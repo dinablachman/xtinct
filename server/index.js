@@ -2,6 +2,8 @@ const express = require('express');
 const axios = require('axios');
 const cheerio = require('cheerio');
 const cors = require('cors');
+const fs = require('fs');
+const path = require('path');
 const app = express();
 const PORT = process.env.PORT || 5174;
 
@@ -1064,6 +1066,17 @@ app.get('/api/tweets/:username', async (req, res) => {
     ongoingRequests.delete(username);
   }
 });
+
+// Single-host production: serve the Vite build next to /api. Local `npm run
+// server` without a prior client build stays API-only.
+const distDir = path.join(__dirname, '..', 'client', 'dist');
+if (fs.existsSync(path.join(distDir, 'index.html'))) {
+  app.use(express.static(distDir));
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' || req.path.startsWith('/api')) return next();
+    res.sendFile(path.join(distDir, 'index.html'));
+  });
+}
 
 app.listen(PORT, (err) => {
   // Express 5 calls this callback on listen errors (e.g. EADDRINUSE).
