@@ -303,9 +303,20 @@ async function extractTweetFromSnapshot(snapshotUrl, waybackTimestamp) {
     // Fallback: HTML parsing
     const $ = cheerio.load(data);
 
-    // The main tweet on a permalink page (scope reply/avatar lookups to it so
-    // we don't pick up conversation replies further down the page).
-    const permalinkTweet = $('.permalink-tweet, .tweet.permalink-tweet, [data-permalink-path]').first();
+    // The focused tweet on a permalink page. A reply page also renders the
+    // parent tweet(s), and every `.tweet` carries `data-permalink-path` with the
+    // parent FIRST in the DOM — so `.first()` on that attribute would grab the
+    // parent and leak its media/quote into the reply. Prefer the `.permalink-tweet`
+    // class (only on the focused tweet), then match by the URL's status id, and
+    // only fall back to the first `[data-permalink-path]`.
+    const currentId = (snapshotUrl.match(/\/status\/(\d+)/) || [])[1] || '';
+    let permalinkTweet = $('.permalink-tweet').first();
+    if (!permalinkTweet.length && currentId) {
+      permalinkTweet = $(`[data-tweet-id="${currentId}"]`).first();
+    }
+    if (!permalinkTweet.length) {
+      permalinkTweet = $('[data-permalink-path]').first();
+    }
     
     // --- tweet text ---
     let text = $('meta[property="og:description"]').attr('content') || '';
@@ -541,10 +552,13 @@ async function extractTweetFromSnapshot(snapshotUrl, waybackTimestamp) {
     // in its own <article> with a single tweetText, so requiring 2+ tweetText in
     // one article avoids misclassifying them as quotes.
     if (!quote) {
-      const currentId = (snapshotUrl.match(/\/status\/(\d+)/) || [])[1] || '';
       $('article').each((i, art) => {
         if (quote) return;
         const $art = $(art);
+        // Only the focused tweet's own article (it uniquely contains a self-link
+        // to the current status id). This prevents a reply to a quote tweet from
+        // inheriting the PARENT article's nested quote.
+        if (currentId && $art.find(`a[href*="/status/${currentId}"]`).length === 0) return;
         if ($art.find('[data-testid="tweetText"]').length < 2) return;
         // The nested quoted tweet's status link (a different tweet id).
         let qHandle = '', qId = '', flEl = null;
@@ -1051,6 +1065,12 @@ app.get('/api/tweets/:username', async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
+app.listen(PORT, (err) => {
+  // Express 5 calls this callback on listen errors (e.g. EADDRINUSE).
+  // Ignoring `err` logs "running" and then the process exits cleanly.
+  if (err) {
+    console.error(`Failed to start server on port ${PORT}: ${err.message}`);
+    process.exit(1);
+  }
   console.log(`Server running on port ${PORT}`);
 });
