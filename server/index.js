@@ -7,7 +7,55 @@ const path = require('path');
 const app = express();
 const PORT = process.env.PORT || 5174;
 
+// Render (and most PaaS) terminate TLS and forward the client IP. Trust only
+// that single hop so req.ip is the visitor, not the proxy — and so spoofed
+// X-Forwarded-For from the client cannot rotate around the rate limiter.
+app.set('trust proxy', 1);
 app.use(cors());
+
+// Twitter/X handles: 1–15 letters, digits, or underscores. Reject anything else
+// before it is interpolated into Wayback query strings.
+const HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
+function normalizeUsername(raw) {
+  const username = String(raw || '').replace(/^@/, '').trim();
+  return HANDLE_RE.test(username) ? username : null;
+}
+
+// Sliding-window limiter for the Wayback-heavy routes. In-memory is enough for
+// a single Render instance; IPs are pruned when their window expires.
+function rateLimit({ windowMs, max }) {
+  const hits = new Map(); // ip -> number[] (timestamps)
+  const sweep = () => {
+    const cutoff = Date.now() - windowMs;
+    for (const [ip, stamps] of hits) {
+      const kept = stamps.filter((t) => t > cutoff);
+      if (kept.length) hits.set(ip, kept);
+      else hits.delete(ip);
+    }
+  };
+  setInterval(sweep, Math.min(windowMs, 60 * 1000)).unref();
+
+  return (req, res, next) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const stamps = (hits.get(ip) || []).filter((t) => t > cutoff);
+    if (stamps.length >= max) {
+      const retrySec = Math.max(1, Math.ceil((stamps[0] + windowMs - now) / 1000));
+      res.set('Retry-After', String(retrySec));
+      return res.status(429).json({
+        error: 'Too many searches. Wait a moment and try again.',
+      });
+    }
+    stamps.push(now);
+    hits.set(ip, stamps);
+    next();
+  };
+}
+
+// ~30 req/min/IP covers a search (stream + profile) plus several scroll pages,
+// and still caps a script hammering distinct usernames.
+const expensiveApiLimit = rateLimit({ windowMs: 60 * 1000, max: 30 });
 
 // Track ongoing requests to prevent duplicates
 const ongoingRequests = new Map();
@@ -160,7 +208,8 @@ function cdxErrorSummary(err) {
 // `limit=` variants are a last-resort fallback only: `limit` returns OLDEST-first
 // up to the cap, so they can truncate prolific accounts and must not win normally.
 async function fetchCDXData(username, retries = 2) {
-  const base = `https://web.archive.org/cdx/search/cdx?url=twitter.com/${username}/status/*&output=json&filter=statuscode:200`;
+  const handle = encodeURIComponent(username);
+  const base = `https://web.archive.org/cdx/search/cdx?url=twitter.com/${handle}/status/*&output=json&filter=statuscode:200`;
   const primary = [base, `${base}&fl=original,timestamp`];
   const fallback = [`${base}&limit=1000`, `${base}&limit=500`];
 
@@ -693,7 +742,8 @@ async function fetchProfileCDX(cdxUrl, retries = 2) {
 // accounts whose latest snapshot is already classic) and one bounded to the
 // classic era (covers active accounts whose recent snapshots are React shells).
 async function getProfileCaptures(username) {
-  const base = `https://web.archive.org/cdx/search/cdx?url=twitter.com/${username}&matchType=exact&output=json&filter=statuscode:200`;
+  const handle = encodeURIComponent(username);
+  const base = `https://web.archive.org/cdx/search/cdx?url=twitter.com/${handle}&matchType=exact&output=json&filter=statuscode:200`;
   const [newest, classic] = await Promise.all([
     fetchProfileCDX(`${base}&limit=-25`),
     fetchProfileCDX(`${base}&to=${PROFILE_CLASSIC_CUTOFF}&limit=-25`),
@@ -811,11 +861,18 @@ async function getProfile(username) {
   return profile;
 }
 
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true });
+});
+
 // Dedicated profile endpoint. The client fetches this in parallel with the
 // tweet stream so the (sometimes slow) profile-page CDX never delays tweets.
 // Profile data is optional, so failures resolve to just the handle, not an error.
-app.get('/api/profile/:username', async (req, res) => {
-  const username = req.params.username.replace(/^@/, '');
+app.get('/api/profile/:username', expensiveApiLimit, async (req, res) => {
+  const username = normalizeUsername(req.params.username);
+  if (!username) {
+    return res.status(400).json({ error: 'Enter a valid Twitter username (1–15 letters, numbers, or underscores).' });
+  }
   try {
     const profile = await getProfile(username);
     res.json({ handle: username, ...(profile || {}) });
@@ -826,8 +883,11 @@ app.get('/api/profile/:username', async (req, res) => {
 });
 
 // Streaming endpoint for progressive loading (paginated for infinite scroll)
-app.get('/api/tweets/stream/:username', async (req, res) => {
-  const username = req.params.username.replace(/^@/, '');
+app.get('/api/tweets/stream/:username', expensiveApiLimit, async (req, res) => {
+  const username = normalizeUsername(req.params.username);
+  if (!username) {
+    return res.status(400).json({ error: 'Enter a valid Twitter username (1–15 letters, numbers, or underscores).' });
+  }
   const page = Math.max(0, parseInt(req.query.page, 10) || 0);
   
   // Set up Server-Sent Events
@@ -968,8 +1028,11 @@ app.get('/api/tweets/stream/:username', async (req, res) => {
 });
 
 // Keep original endpoint for backward compatibility
-app.get('/api/tweets/:username', async (req, res) => {
-  const username = req.params.username.replace(/^@/, '');
+app.get('/api/tweets/:username', expensiveApiLimit, async (req, res) => {
+  const username = normalizeUsername(req.params.username);
+  if (!username) {
+    return res.status(400).json({ error: 'Enter a valid Twitter username (1–15 letters, numbers, or underscores).' });
+  }
   
   // Check if there's already a request in progress for this username
   if (ongoingRequests.has(username)) {
@@ -1078,7 +1141,8 @@ if (fs.existsSync(path.join(distDir, 'index.html'))) {
   });
 }
 
-app.listen(PORT, (err) => {
+// Hosts like Render inject PORT and expect the process to bind all interfaces.
+app.listen(PORT, '0.0.0.0', (err) => {
   // Express 5 calls this callback on listen errors (e.g. EADDRINUSE).
   // Ignoring `err` logs "running" and then the process exits cleanly.
   if (err) {
