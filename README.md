@@ -2,6 +2,10 @@
 
 a tool to view archived tweets from suspended or deleted twitter accounts using the wayback machine.
 
+**demo:** _add the public host URL here after the first deploy_
+
+the source repo stays private. the live demo is one Node process that serves the built client and the API together.
+
 ## what is this?
 
 xTinct allows you to search for and view cached/captured tweets from twitter accounts that have been suspended, deleted, or otherwise made inaccessible. it works by querying the internet archive's wayback machine for historical snapshots of twitter profiles and extracting the tweet content from those archived pages.
@@ -33,33 +37,22 @@ this application uses the following data sources:
 
 1. **clone the repository**
    ```bash
-   git clone https://github.com/yourusername/xtinct.git
+   git clone git@github.com:dinablachman/xtinct.git
    cd xtinct
    ```
 
 2. **install dependencies**
    ```bash
-   # install root dependencies
    npm install
-   
-   # install wayback-twitter-app dependencies
-   cd wayback-twitter-app
-   npm install
-   
-   # install client dependencies
-   cd client
-   npm install
-   
-   # install server dependencies
-   cd ../server
-   npm install
+   npm install --prefix client
+   npm install --prefix server
    ```
 
 ## usage
 
-### running the application
+### local development
 
-from the `wayback-twitter-app` directory:
+from the repo root:
 
 ```bash
 # run both frontend and backend together
@@ -80,19 +73,21 @@ the application will be available at:
 2. click "search" to find archived tweets
 3. view the extracted tweet content and timestamps
 
-### standalone script
+## deploy (single node host)
 
-you can also use the standalone script in the root directory:
+one process serves `/api/*` and the built client. on any Node host (Render, Railway, Fly, etc.):
 
-```bash
-node scrapeUsernames.js
-```
+- **build:** `npm run build`
+- **start:** `npm start`
+- **port:** the host's `PORT` env var (already read)
 
-edit the `TWEET_ID` variable in the script to search for a specific tweet.
+after the first deploy, paste the public URL into the demo line at the top of this readme.
 
 ## api endpoints
 
+- `GET /api/tweets/stream/:username` - stream archived tweets (SSE, paginated)
 - `GET /api/tweets/:username` - fetch archived tweets for a given username
+- `GET /api/profile/:username` - fetch archived profile fields
 
 ## technical details
 
@@ -108,10 +103,6 @@ edit the `TWEET_ID` variable in the script to search for a specific tweet.
 - only works for accounts that were archived by the wayback machine for now
 - tweet content extraction depends on the snapshot quality and twitter's page structure
 - some tweets may be incomplete or missing due to archival gaps
-
-## contributing
-
-contributions are welcome! please feel free to submit issues, feature requests, or pull requests.
 
 ## license
 
