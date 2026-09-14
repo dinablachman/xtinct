@@ -811,6 +811,10 @@ async function getProfile(username) {
   return profile;
 }
 
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true });
+});
+
 // Dedicated profile endpoint. The client fetches this in parallel with the
 // tweet stream so the (sometimes slow) profile-page CDX never delays tweets.
 // Profile data is optional, so failures resolve to just the handle, not an error.
@@ -1078,7 +1082,8 @@ if (fs.existsSync(path.join(distDir, 'index.html'))) {
   });
 }
 
-app.listen(PORT, (err) => {
+// Hosts like Render inject PORT and expect the process to bind all interfaces.
+app.listen(PORT, '0.0.0.0', (err) => {
   // Express 5 calls this callback on listen errors (e.g. EADDRINUSE).
   // Ignoring `err` logs "running" and then the process exits cleanly.
   if (err) {

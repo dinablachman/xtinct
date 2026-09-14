@@ -4,7 +4,7 @@ a tool to view archived tweets from suspended or deleted twitter accounts using 
 
 **demo:** _add the public host URL here after the first deploy_
 
-the source repo stays private. the live demo is one Node process that serves the built client and the API together.
+the live demo is one Node process that serves the built client and the API together.
 
 ## what is this?
 
@@ -80,6 +80,11 @@ one process serves `/api/*` and the built client. on any Node host (Render, Rail
 - **build:** `npm run build`
 - **start:** `npm start`
 - **port:** the host's `PORT` env var (already read)
+- **health:** `GET /api/health`
+
+this repo includes a Render Blueprint (`render.yaml`) and a `Dockerfile`. the one-click Render deploy:
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/dinablachman/xtinct)
 
 after the first deploy, paste the public URL into the demo line at the top of this readme.
 
