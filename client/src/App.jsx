@@ -270,6 +270,14 @@ function sortByNewest(list) {
   return [...list].sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
 }
 
+const HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/
+function normalizeUsername(raw) {
+  return String(raw || '').replace(/^@/, '').trim()
+}
+function isValidUsername(raw) {
+  return HANDLE_RE.test(normalizeUsername(raw))
+}
+
 function App() {
   const [username, setUsername] = useState('')
   // The username of the profile currently loaded/displayed. Only updates on
@@ -304,7 +312,7 @@ function App() {
   // previous search can be discarded instead of overwriting the current one.
   const profileReqRef = useRef('')
 
-  const cleanUsername = username.replace(/^@/, '')
+  const cleanUsername = normalizeUsername(username)
   const displayName = profile?.displayName || loadedUsername || 'Unknown'
   const isLoading = streaming || loadingMore
 
@@ -370,7 +378,7 @@ function App() {
     setProgress({ loaded: 0, total: 0 })
 
     try {
-      const eventSource = new EventSource(`/api/tweets/stream/${user}?page=${pageNum}`)
+      const eventSource = new EventSource(`/api/tweets/stream/${encodeURIComponent(user)}?page=${pageNum}`)
       eventSourceRef.current = eventSource
 
       const finish = () => {
@@ -462,7 +470,7 @@ function App() {
   const loadProfile = (user) => {
     if (!user) return
     profileReqRef.current = user
-    fetch(`/api/profile/${user}`)
+    fetch(`/api/profile/${encodeURIComponent(user)}`)
       .then(r => (r.ok ? r.json() : null))
       .then(data => {
         if (!data || profileReqRef.current !== user) return
@@ -479,6 +487,14 @@ function App() {
 
   const handleSubmit = async (e) => {
     e.preventDefault()
+    if (!cleanUsername) {
+      setError('Enter a Twitter username.')
+      return
+    }
+    if (!isValidUsername(cleanUsername)) {
+      setError('Enter a valid Twitter username (1–15 letters, numbers, or underscores).')
+      return
+    }
     setError('')
     clearTweetBuffer()
     setTweets([])
@@ -490,7 +506,6 @@ function App() {
     setAtListEnd(false)
     setPage(0)
     setHasSearched(true)
-    if (!cleanUsername.trim()) return
     setLoadedUsername(cleanUsername)
     loadPage(cleanUsername, 0, false)
     loadProfile(cleanUsername)
@@ -568,6 +583,7 @@ function App() {
                 placeholder="@username"
                 value={`@${cleanUsername}`}
                 onChange={e => setUsername(e.target.value.replace(/^@/, ''))}
+                maxLength={16}
                 spellCheck="false"
               />
               <button type="submit" className="tw-btn" disabled={loading}>
@@ -616,6 +632,7 @@ function App() {
                   placeholder="@username"
                   value={`@${cleanUsername}`}
                   onChange={e => setUsername(e.target.value.replace(/^@/, ''))}
+                  maxLength={16}
                   spellCheck="false"
                 />
                 <button type="submit" className="tw-btn" disabled={loading}>
