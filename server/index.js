@@ -4,6 +4,14 @@ const cheerio = require('cheerio');
 const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
+const {
+  ARCHIVE_BLOCK_MESSAGE,
+  isBlockError,
+  archiveIsBlocked,
+  noteArchiveSuccess,
+  noteArchiveFailure,
+  archiveBlockResponse,
+} = require('./archiveBlock');
 const app = express();
 const PORT = process.env.PORT || 5174;
 
@@ -110,11 +118,18 @@ function parseWaybackTimestamp(waybackTs) {
 // fast-but-empty response can't "win" the Promise.any race below over a slower
 // response that actually has captures.
 async function fetchCDXUrl(cdxUrl, signal) {
-  const { data } = await axios.get(cdxUrl, {
-    timeout: 15000, // ceiling, not a floor: the winner usually returns in ~2s
-    signal,
-    headers: { 'User-Agent': 'Mozilla/5.0 (compatible; WaybackBot/1.0)' },
-  });
+  let data;
+  try {
+    ({ data } = await axios.get(cdxUrl, {
+      timeout: 15000, // ceiling, not a floor: the winner usually returns in ~2s
+      signal,
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; WaybackBot/1.0)' },
+    }));
+  } catch (err) {
+    if (isBlockError(err)) noteArchiveFailure(err);
+    throw err;
+  }
+  noteArchiveSuccess();
   if (!Array.isArray(data) || data.length <= 1) {
     throw new Error('empty CDX result');
   }
@@ -165,15 +180,19 @@ async function fetchCDXData(username, retries = 2) {
   const fallback = [`${base}&limit=1000`, `${base}&limit=500`];
 
   for (let attempt = 0; attempt < retries; attempt++) {
+    if (archiveIsBlocked()) break;
     for (const group of [primary, fallback]) {
+      if (archiveIsBlocked()) break;
       try {
         const data = await raceCDXUrls(group);
         console.log(`Successfully fetched ${data.length - 1} captures from CDX API`);
         return data;
       } catch (err) {
         console.log(`CDX attempt ${attempt + 1} round failed: ${cdxErrorSummary(err)}`);
+        if (archiveIsBlocked()) break;
       }
     }
+    if (archiveIsBlocked()) break;
     // Back off before the next full retry (skip after the last attempt).
     if (attempt < retries - 1) {
       await new Promise(resolve => setTimeout(resolve, 2000));
@@ -263,16 +282,6 @@ function upgradeAvatarSize(url) {
   return (url || '').replace(/_(normal|bigger|mini|reasonably_small)\./, '_400x400.');
 }
 
-// A connection refusal/reset OR an explicit rate-limit status (429/503) from
-// Wayback means we're being throttled or IP-blocked; callers use this to stop
-// hammering a wall (and to avoid caching the failure as a "no tweet").
-function isBlockError(err) {
-  const code = err && (err.code || (err.cause && err.cause.code));
-  const status = err && err.response && err.response.status;
-  return code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'EAI_AGAIN'
-    || status === 429 || status === 503;
-}
-
 // Helper: fetch and extract tweet content + author identity from a Wayback snapshot
 async function extractTweetFromSnapshot(snapshotUrl, waybackTimestamp) {
   const empty = {
@@ -289,6 +298,7 @@ async function extractTweetFromSnapshot(snapshotUrl, waybackTimestamp) {
       headers: { 'User-Agent': 'Mozilla/5.0' },
       timeout: 7000, // 7 second timeout per request
     });
+    noteArchiveSuccess();
     
     // Try JSON first
     if (headers['content-type'] && headers['content-type'].includes('application/json')) {
@@ -617,7 +627,10 @@ async function extractTweetFromSnapshot(snapshotUrl, waybackTimestamp) {
       };
     }
   } catch (err) {
-    if (isBlockError(err)) throw err; // surface so the page can bail early
+    if (isBlockError(err)) {
+      noteArchiveFailure(err);
+      throw err; // surface so the page can bail early
+    }
     // Skip failed requests silently
     console.log(`Failed to fetch ${snapshotUrl}: ${err.message}`);
   }
@@ -670,6 +683,7 @@ async function fetchProfileCDX(cdxUrl, retries = 2) {
         timeout: 15000,
         headers: { 'User-Agent': 'Mozilla/5.0 (compatible; WaybackBot/1.0)' },
       });
+      noteArchiveSuccess();
       if (!Array.isArray(data) || data.length <= 1) return [];
       const headers = data[0];
       const urlIdx = headers.indexOf('original');
@@ -680,7 +694,9 @@ async function fetchProfileCDX(cdxUrl, retries = 2) {
         .map(r => ({ url: r[urlIdx], timestamp: r[tsIdx] }))
         .filter(c => c.url && c.timestamp);
     } catch (err) {
+      if (isBlockError(err)) noteArchiveFailure(err);
       console.log(`Profile CDX attempt ${attempt + 1} failed: ${err.message}`);
+      if (archiveIsBlocked()) return [];
       if (attempt < retries - 1) await new Promise(r => setTimeout(r, 1500));
     }
   }
@@ -780,6 +796,7 @@ async function getProfile(username) {
   const merged = {};
   let fetched = 0;
   for (const cap of captures) {
+    if (archiveIsBlocked()) break;
     if (fetched >= PROFILE_SNAPSHOT_CAP) break;
     if (PROFILE_FIELDS.every(f => merged[f])) break; // all fields filled
     const snapshotUrl = `https://web.archive.org/web/${cap.timestamp}id_/${cap.url}`;
@@ -787,15 +804,21 @@ async function getProfile(username) {
     let parsed = null;
     try {
       parsed = await limit.run(async () => {
+        if (archiveIsBlocked()) return null;
         await new Promise(r => setTimeout(r, 50 + Math.random() * 150));
+        if (archiveIsBlocked()) return null;
         const { data } = await axios.get(snapshotUrl, {
           headers: { 'User-Agent': 'Mozilla/5.0' },
           timeout: 7000,
         });
+        noteArchiveSuccess();
         return extractProfileFromSnapshot(cheerio.load(data), cap.timestamp);
       });
     } catch (err) {
-      if (isBlockError(err)) break; // stop hammering a throttling wall
+      if (isBlockError(err)) {
+        noteArchiveFailure(err);
+        break; // stop hammering a throttling wall
+      }
       continue;
     }
     if (!parsed) continue;
@@ -815,6 +838,7 @@ async function getProfile(username) {
 // tweet stream so the (sometimes slow) profile-page CDX never delays tweets.
 // Profile data is optional, so failures resolve to just the handle, not an error.
 app.get('/api/profile/:username', async (req, res) => {
+  if (archiveBlockResponse(res)) return;
   const username = req.params.username.replace(/^@/, '');
   try {
     const profile = await getProfile(username);
@@ -827,9 +851,10 @@ app.get('/api/profile/:username', async (req, res) => {
 
 // Streaming endpoint for progressive loading (paginated for infinite scroll)
 app.get('/api/tweets/stream/:username', async (req, res) => {
+  if (archiveBlockResponse(res)) return;
   const username = req.params.username.replace(/^@/, '');
   const page = Math.max(0, parseInt(req.query.page, 10) || 0);
-  
+
   // Set up Server-Sent Events
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
@@ -843,9 +868,10 @@ app.get('/api/tweets/stream/:username', async (req, res) => {
   // the user navigates away), stop processing this page so we don't keep
   // hammering Wayback with fetches whose results nobody will see.
   let aborted = false;
-  // Circuit breaker: once Wayback starts refusing connections, stop firing the
-  // rest of this page's fetches (hammering a wall only prolongs the block).
-  // Per-request scope means it resets on the next page — no sticky global block.
+  // Per-page stop: three block errors on this response skip the rest of the
+  // page. A 429, a 503, or three connection refusals also set blockedUntil
+  // for the whole process; new stream and profile requests get 503 until it
+  // expires. This flag still resets on the next page.
   let circuitOpen = false;
   let connectionFailures = 0;
   const BLOCK_THRESHOLD = 3;
@@ -884,7 +910,7 @@ app.get('/api/tweets/stream/:username', async (req, res) => {
       return limit.run(async () => {
         // Bail before doing any network work if the client is gone or the
         // breaker already tripped (Wayback is refusing us).
-        if (aborted || circuitOpen) return null;
+        if (aborted || circuitOpen || archiveIsBlocked()) return null;
         try {
           const tweet = await getTweet(snapshotUrl, cap.timestamp);
           if (aborted) return null;
@@ -943,7 +969,7 @@ app.get('/api/tweets/stream/:username', async (req, res) => {
             if (!circuitOpen && connectionFailures >= BLOCK_THRESHOLD) {
               circuitOpen = true;
               console.warn(`Circuit opened for @${username}: Wayback refusing connections`);
-              sendEvent('error', { message: 'The archive is rate-limiting requests right now. Wait a moment and try again.' });
+              sendEvent('error', { message: ARCHIVE_BLOCK_MESSAGE });
             }
           }
           return null; // resolve so Promise.all settles; queued tasks see circuitOpen
@@ -954,14 +980,21 @@ app.get('/api/tweets/stream/:username', async (req, res) => {
     console.log(`Processing page ${page} (${pageCaptures.length} snapshots) for @${username}...`);
     await Promise.all(tweetPromises);
     
-    // Skip completion if the client left or the breaker tripped (error already sent).
+    // Skip completion if the client left or this page already sent an error.
     if (aborted || circuitOpen) return;
+    // A 429/503 trips the process block before this page's own counter hits 3.
+    // Tell this client too, so it does not treat a half-finished page as done.
+    if (archiveIsBlocked()) {
+      sendEvent('error', { message: ARCHIVE_BLOCK_MESSAGE });
+      return;
+    }
     // Send completion signal (with paging info so the client knows to keep going)
     sendEvent('complete', { page, hasMore });
     
   } catch (err) {
     console.error(`Error fetching tweets for @${username}:`, err.message);
-    sendEvent('error', { message: err.message });
+    const message = archiveIsBlocked() ? ARCHIVE_BLOCK_MESSAGE : err.message;
+    sendEvent('error', { message });
   } finally {
     res.end();
   }
@@ -1078,12 +1111,16 @@ if (fs.existsSync(path.join(distDir, 'index.html'))) {
   });
 }
 
-app.listen(PORT, (err) => {
-  // Express 5 calls this callback on listen errors (e.g. EADDRINUSE).
-  // Ignoring `err` logs "running" and then the process exits cleanly.
-  if (err) {
-    console.error(`Failed to start server on port ${PORT}: ${err.message}`);
-    process.exit(1);
-  }
-  console.log(`Server running on port ${PORT}`);
-});
+if (require.main === module) {
+  app.listen(PORT, (err) => {
+    // Express 5 calls this callback on listen errors (e.g. EADDRINUSE).
+    // Ignoring `err` logs "running" and then the process exits cleanly.
+    if (err) {
+      console.error(`Failed to start server on port ${PORT}: ${err.message}`);
+      process.exit(1);
+    }
+    console.log(`Server running on port ${PORT}`);
+  });
+}
+
+module.exports = app;
