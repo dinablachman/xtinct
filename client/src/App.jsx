@@ -1,5 +1,6 @@
 import { useState, useRef, useMemo, useEffect, memo } from 'react'
 import './App.css'
+import { presentEra } from './eras'
 
 function formatDate(dateStr) {
   if (!dateStr) return 'No date found'
@@ -9,6 +10,12 @@ function formatDate(dateStr) {
     year: 'numeric', month: 'short', day: 'numeric',
     hour: 'numeric', minute: '2-digit', hour12: true
   })
+}
+
+function formatEraDate(dateStr) {
+  const d = new Date(dateStr)
+  if (isNaN(d.getTime())) return ''
+  return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
 }
 
 // Real Twitter hides the leading @mentions of a reply from the body and shows
@@ -193,8 +200,46 @@ function QuoteCard({ quote }) {
   )
 }
 
+function ActionIcon({ d, filled }) {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        d={d}
+        fill={filled ? 'currentColor' : 'none'}
+        stroke={filled ? 'none' : 'currentColor'}
+        strokeWidth={filled ? undefined : 1.7}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
+const ACTION_PATHS = {
+  reply: 'M12 20.2a7.6 7.6 0 0 1-3.1-.7L4.2 20.6l.8-3.2A7.6 7.6 0 1 1 12 20.2z',
+  retweet: 'M4.8 8.2h10.4a2.4 2.4 0 0 1 2.4 2.4v2.2M14.6 5.2 17.6 8.2 14.6 11.2M19.2 15.8H8.8a2.4 2.4 0 0 1-2.4-2.4v-2.2M9.4 18.8 6.4 15.8 9.4 12.8',
+  heart: 'M12 19.2 5.2 12.6a3.6 3.6 0 0 1 5.1-5.1L12 9.2l1.7-1.7a3.6 3.6 0 0 1 5.1 5.1L12 19.2z',
+  star: 'M12 3.6l2.2 4.6 5 .7-3.6 3.5.9 5.1L12 15.2 7.5 17.5l.9-5.1L4.8 8.9l5-.7L12 3.6z',
+  views: 'M5 19V11M12 19V6M19 19v-6',
+  bookmark: 'M6.6 4h10.8v15.6L12 16.4 6.6 19.6V4z',
+  share: 'M12 15.2V4.4M8.2 8 12 4.2 15.8 8M6 13.2v5.2h12v-5.2',
+}
+
+function TweetActions({ favorite, outline, showViews }) {
+  return (
+    <div className="xt-actions" aria-hidden="true">
+      <ActionIcon d={ACTION_PATHS.reply} />
+      <ActionIcon d={ACTION_PATHS.retweet} />
+      <ActionIcon d={favorite === 'star' ? ACTION_PATHS.star : ACTION_PATHS.heart} filled={!outline} />
+      {showViews && <ActionIcon d={ACTION_PATHS.views} />}
+      {showViews && <ActionIcon d={ACTION_PATHS.bookmark} />}
+      <ActionIcon d={ACTION_PATHS.share} />
+    </div>
+  )
+}
+
 // Memoized row so already-rendered tweets don't re-render as new ones stream in.
-const TweetRow = memo(function TweetRow({ tweet, displayName, handle, profileAvatarUrl }) {
+const TweetRow = memo(function TweetRow({ tweet, displayName, handle, profileAvatarUrl, showActions, favorite, outline, showViews }) {
   // Always use the one canonical account avatar (resolved once per profile load)
   // rather than a per-tweet avatar — on reply permalinks the per-tweet scrape can
   // pick up the replied-to user's pfp instead of the account's.
@@ -244,6 +289,7 @@ const TweetRow = memo(function TweetRow({ tweet, displayName, handle, profileAva
           </div>
         )}
         {tweet.quote && <QuoteCard quote={tweet.quote} />}
+        {showActions && <TweetActions favorite={favorite} outline={outline} showViews={showViews} />}
       </div>
     </li>
   )
@@ -290,6 +336,9 @@ function App() {
   // Total archived tweets for the account (from the stream's meta event), shown
   // as the post count in the collapsed sticky header.
   const [totalPosts, setTotalPosts] = useState(0)
+  // Skin for the whole profile, chosen from the newest post's date. Null until
+  // the stream's meta event arrives; the column layout is the stand-in.
+  const [era, setEra] = useState(null)
   const [error, setError] = useState('')
   const [hasSearched, setHasSearched] = useState(false)
   // Show the floating jump-to-top button once the user has scrolled down a bit.
@@ -396,6 +445,7 @@ function App() {
           case 'meta':
             setHasMore(data.hasMore)
             if (typeof data.total === 'number') setTotalPosts(data.total)
+            if (data.era) setEra(data.era)
             break
           case 'progress':
             setProgress(data)
@@ -486,6 +536,7 @@ function App() {
     setActiveTab('posts')
     setProgress({ loaded: 0, total: 0 })
     setTotalPosts(0)
+    setEra(null)
     setHasMore(false)
     setAtListEnd(false)
     setPage(0)
@@ -542,6 +593,7 @@ function App() {
     setError('')
     setProgress({ loaded: 0, total: 0 })
     setTotalPosts(0)
+    setEra(null)
     setHasMore(false)
     setAtListEnd(false)
     setPage(0)
@@ -551,6 +603,8 @@ function App() {
   }
 
   const profileAvatarUrl = profile?.avatarUrl
+  const skin = presentEra(era)
+  const eraDate = skin.determined && skin.postedAt ? formatEraDate(skin.postedAt) : ''
 
   return (
     <div>
@@ -579,7 +633,7 @@ function App() {
         </div>
       ) : (
         // Results screen - Twitter-style profile layout
-        <div className="xt-app">
+        <div className="xt-app" data-era={skin.id}>
           {showJumpTop && (
             <button
               type="button"
@@ -625,7 +679,7 @@ function App() {
             </div>
           </header>
 
-          <div className="xt-profile">
+          <div className="xt-profile" data-era={skin.id} data-font={skin.font} data-favorite={skin.favorite}>
             {error && <div className="tw-error" style={{ padding: '12px 18px', margin: 0 }}>{error}</div>}
 
             {/* Banner — archived header image when recovered, else the gradient */}
@@ -650,6 +704,7 @@ function App() {
                   <div className="xt-display-name">{displayName}</div>
                 )}
                 <div className="xt-handle">@{loadedUsername}</div>
+                {eraDate && <div className="xt-era-note">Latest archived post · {eraDate}</div>}
               </div>
 
               {profile?.bio && <p className="xt-bio">{profile.bio}</p>}
@@ -675,25 +730,30 @@ function App() {
 
               {(profile?.following || profile?.followers) && (
                 <div className="xt-stats">
-                  {profile?.following && <span><strong>{profile.following}</strong> Following</span>}
-                  {profile?.followers && <span><strong>{profile.followers}</strong> Followers</span>}
+                  {profile?.following && (
+                    <span className="xt-stat"><strong>{profile.following}</strong> <span className="xt-stat-label">{skin.following}</span></span>
+                  )}
+                  {profile?.followers && (
+                    <span className="xt-stat"><strong>{profile.followers}</strong> <span className="xt-stat-label">{skin.followers}</span></span>
+                  )}
                 </div>
               )}
             </div>
 
             {/* Tabs */}
+            <div className="xt-feed">
             <div className="xt-tabs">
               <button
                 className={`xt-tab ${activeTab === 'posts' ? 'is-active' : ''}`}
                 onClick={() => setActiveTab('posts')}
               >
-                Posts
+                {skin.tabPosts}
               </button>
               <button
                 className={`xt-tab ${activeTab === 'replies' ? 'is-active' : ''}`}
                 onClick={() => setActiveTab('replies')}
               >
-                Replies
+                {skin.tabReplies}
               </button>
             </div>
 
@@ -707,17 +767,22 @@ function App() {
                   displayName={displayName}
                   handle={loadedUsername}
                   profileAvatarUrl={profileAvatarUrl}
+                  showActions={skin.showActions}
+                  favorite={skin.favorite}
+                  outline={skin.outline}
+                  showViews={skin.showViews}
                 />
               ))}
               {Array.from({ length: skeletonCount }).map((_, i) => (
                 <TweetSkeleton key={`sk-${i}`} />
               ))}
               {!streaming && !loadingMore && shown.length === 0 && (
-                <li className="xt-empty">No {activeTab} found in the archive.</li>
+                <li className="xt-empty">No {(activeTab === 'replies' ? skin.tabReplies : skin.tabPosts).toLowerCase()} found in the archive.</li>
               )}
               {/* Sentinel: when this scrolls into view, the next page loads. */}
               {hasMore && <li ref={sentinelRef} className="xt-sentinel" aria-hidden="true" />}
             </ul>
+            </div>
           </div>
         </div>
       )}

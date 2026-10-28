@@ -464,6 +464,32 @@
   font-weight: 700;
 }
 
+.xt-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.xt-era-note {
+  margin-top: 6px;
+  font-size: 13px;
+  color: var(--tw-text-muted);
+}
+
+.xt-actions {
+  display: flex;
+  align-items: center;
+  margin-top: 12px;
+  max-width: 380px;
+  color: var(--tw-text-muted);
+}
+
+.xt-actions svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+}
+
 /* Tabs */
 .xt-tabs {
   display: flex;
@@ -824,5 +850,244 @@ a.xt-quote:hover {
   }
   .xt-brand {
     font-size: 18px;
+  }
+}
+
+/* ===================================================================
+   Era skins. One skin for the whole profile, from the newest post.
+   The search bar stays outside .xt-profile and keeps the app chrome.
+   =================================================================== */
+
+.xt-profile[data-font="lucida"] {
+  font-family: "Lucida Grande", "Lucida Sans Unicode", "Trebuchet MS", "Karla", sans-serif;
+}
+
+.xt-profile[data-font="helvetica"] {
+  font-family: "Helvetica Neue", Helvetica, "Inter", Arial, sans-serif;
+}
+
+.xt-profile[data-font="gotham"] {
+  font-family: Gotham, "Montserrat", "Helvetica Neue", sans-serif;
+}
+
+.xt-profile[data-font="system"] {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Roboto", Helvetica, Arial, sans-serif;
+}
+
+.xt-profile[data-font="chirp"] {
+  font-family: Chirp, "Mona Sans", "Inter", sans-serif;
+}
+
+.xt-profile[data-font="chirp"] .xt-display-name {
+  font-weight: 800;
+  letter-spacing: -0.03em;
+}
+
+/* 2006-2010. Sky page, white timeline, identity on the right. */
+.xt-app[data-era="foundational"] {
+  background: #C0DEED;
+}
+
+.xt-profile[data-era="foundational"] {
+  --tw-text: #333333;
+  --tw-text-muted: #666666;
+  --tw-blue: #2276BB;
+  --tw-border: #e6e6e6;
+  max-width: 920px;
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 16px;
+  padding: 18px 16px 32px;
+  background: transparent;
+  border: 0;
+  font-size: 13px;
+}
+
+.xt-profile[data-era="foundational"] .xt-banner {
+  display: none;
+}
+
+.xt-profile[data-era="foundational"] .xt-feed {
+  order: 0;
+  flex: 1;
+  min-width: 0;
+  background: #fff;
+  border-radius: 6px;
+  border: 1px solid #fff;
+}
+
+.xt-profile[data-era="foundational"] .xt-header {
+  order: 1;
+  width: 210px;
+  flex-shrink: 0;
+  padding: 4px 0 0;
+}
+
+.xt-profile[data-era="foundational"] .xt-avatar-wrap,
+.xt-profile[data-era="foundational"] .xt-avatar-img,
+.xt-profile[data-era="foundational"] .xt-tweet-avatar,
+.xt-profile[data-era="foundational"] .xt-tweet-avatar .xt-avatar-placeholder {
+  border-radius: 2px;
+}
+
+.xt-profile[data-era="foundational"] .xt-avatar-wrap {
+  width: 73px;
+  height: 73px;
+  margin: 0 0 8px;
+  border: 3px solid #fff;
+}
+
+.xt-profile[data-era="foundational"] .xt-display-name {
+  color: #2276BB;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.xt-profile[data-era="foundational"] .xt-tweet-text,
+.xt-profile[data-era="foundational"] .xt-tab {
+  font-size: 13px;
+}
+
+.xt-profile[data-era="foundational"] .xt-stats {
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.xt-profile[data-era="foundational"] .xt-stats strong {
+  color: #2276BB;
+}
+
+.xt-profile[data-era="foundational"] .xt-tab.is-active::after {
+  display: none;
+}
+
+/* 2010-2014. Cover band, square avatar, blue counts, small-caps labels. */
+.xt-profile[data-era="cover"] {
+  --tw-text: #292f33;
+  --tw-text-muted: #8899a6;
+  --tw-blue: #0084B4;
+  --tw-border: #e1e8ed;
+}
+
+.xt-profile[data-era="cover"] .xt-banner {
+  background: #16324F;
+}
+
+.xt-profile[data-era="cover"] .xt-avatar-wrap,
+.xt-profile[data-era="cover"] .xt-avatar-img,
+.xt-profile[data-era="cover"] .xt-tweet-avatar,
+.xt-profile[data-era="cover"] .xt-tweet-avatar .xt-avatar-placeholder {
+  border-radius: 4px;
+}
+
+.xt-profile[data-era="cover"] .xt-display-name {
+  letter-spacing: -0.02em;
+  font-weight: 700;
+}
+
+.xt-profile[data-era="cover"] .xt-stat {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0;
+}
+
+.xt-profile[data-era="cover"] .xt-stat-label {
+  order: -1;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.xt-profile[data-era="cover"] .xt-stats strong {
+  color: #0084B4;
+  font-size: 18px;
+}
+
+/* 2014-2017. Square-ish avatars, actions grouped on the right. */
+.xt-profile[data-era="spread"] .xt-avatar-wrap,
+.xt-profile[data-era="spread"] .xt-avatar-img,
+.xt-profile[data-era="spread"] .xt-tweet-avatar,
+.xt-profile[data-era="spread"] .xt-tweet-avatar .xt-avatar-placeholder {
+  border-radius: 8px;
+}
+
+.xt-profile[data-era="spread"] .xt-display-name {
+  letter-spacing: 0.01em;
+}
+
+.xt-profile[data-era="spread"] .xt-actions {
+  justify-content: flex-end;
+  gap: 18px;
+  max-width: none;
+}
+
+/* 2017-mid 2019. Circles, heart, lowercase counts. */
+.xt-profile[data-era="circular"] .xt-stat-label {
+  text-transform: lowercase;
+  font-weight: 400;
+}
+
+.xt-profile[data-era="circular"] .xt-actions {
+  justify-content: flex-start;
+  gap: 28px;
+}
+
+.xt-profile[data-era="column"] .xt-actions,
+.xt-profile[data-era="x"] .xt-actions {
+  justify-content: space-between;
+}
+
+/* July 2023 onward. Black stage, Chirp-like type. */
+.xt-app[data-era="x"] {
+  background: #000;
+}
+
+.xt-profile[data-era="x"] {
+  --tw-text: #e7e9ea;
+  --tw-text-muted: #71767b;
+  --tw-blue: #1d9bf0;
+  --tw-border: #2f3336;
+  --tw-bg: #000;
+  background: #000;
+  border-color: #2f3336;
+}
+
+.xt-profile[data-era="x"] .xt-banner {
+  background: #202327;
+}
+
+.xt-profile[data-era="x"] .xt-avatar-wrap {
+  border-color: #000;
+  background: #000;
+}
+
+.xt-profile[data-era="x"] .xt-tweet:hover,
+.xt-profile[data-era="x"] .xt-tab:hover {
+  background: #080808;
+}
+
+.xt-profile[data-era="x"] .xt-skeleton-avatar,
+.xt-profile[data-era="x"] .xt-skeleton-line {
+  background: #16181c;
+}
+
+@media (max-width: 700px) {
+  .xt-profile[data-era="foundational"] {
+    flex-direction: column;
+  }
+  .xt-profile[data-era="foundational"] .xt-header {
+    width: auto;
+    order: 0;
+  }
+  .xt-profile[data-era="foundational"] .xt-feed {
+    order: 1;
+  }
+  .xt-profile[data-era="foundational"] .xt-avatar-wrap {
+    width: 64px;
+    height: 64px;
+    margin-top: 0;
   }
 }

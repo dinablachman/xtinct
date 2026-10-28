@@ -4,6 +4,7 @@ const cheerio = require('cheerio');
 const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
+const { eraForCaptures, statusId } = require('./era');
 const app = express();
 const PORT = process.env.PORT || 5174;
 
@@ -26,7 +27,7 @@ function pageRange(page) {
 // timeline doesn't re-hit the CDX API on every page. The slow part (snapshot
 // fetches) still runs per page; this just avoids re-discovering the tweet list.
 const CAPTURE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
-const captureCache = new Map(); // username -> { captures: [...], expires: number }
+const captureCache = new Map(); // username -> { captures, complete, expires }
 
 // Cache of fully parsed tweets keyed by snapshot URL. Archived tweets never
 // change, so once we've fetched + scraped a snapshot we can serve it from
@@ -169,7 +170,9 @@ async function fetchCDXData(username, retries = 2) {
       try {
         const data = await raceCDXUrls(group);
         console.log(`Successfully fetched ${data.length - 1} captures from CDX API`);
-        return data;
+        // The limit= fallback is oldest-first and can omit the newest posts, so
+        // it must not be used to decide the profile's era.
+        return { rows: data, complete: group === primary };
       } catch (err) {
         console.log(`CDX attempt ${attempt + 1} round failed: ${cdxErrorSummary(err)}`);
       }
@@ -183,6 +186,36 @@ async function fetchCDXData(username, retries = 2) {
   throw new Error('All CDX API attempts failed');
 }
 
+// Newest captures only. Used when the full CDX index timed out, so the era can
+// still follow the latest post instead of the oldest-first fallback. The max
+// status id in this window is the newest post among recently archived URLs.
+// A wide window is better, but the archive often answers a short one and
+// drops the long one, so a smaller newest-window is the second try.
+async function fetchNewestCaptureSample(username) {
+  const limits = [-400, -40];
+  let lastErr;
+  for (const limit of limits) {
+    const url = `https://web.archive.org/cdx/search/cdx?url=twitter.com/${username}/status/*&output=json&fl=original,timestamp&filter=statuscode:200&limit=${limit}`;
+    try {
+      const { data } = await axios.get(url, {
+        timeout: 28000,
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; WaybackBot/1.0)' },
+      });
+      if (!Array.isArray(data) || data.length <= 1) return [];
+      const headers = data[0];
+      const urlIdx = headers.indexOf('original');
+      if (urlIdx < 0) return [];
+      return data.slice(1)
+        .filter(row => row[urlIdx])
+        .map(row => ({ url: row[urlIdx] }));
+    } catch (err) {
+      lastErr = err;
+      console.log(`Newest-capture sample limit=${limit} failed for @${username}: ${err.message}`);
+    }
+  }
+  throw lastErr;
+}
+
 // Helper: collapse multiple archived captures of the same tweet down to a
 // single capture, keeping the newest snapshot. Wayback re-crawls the same tweet
 // many times, so without this we waste fetches re-scraping identical tweets and
@@ -193,8 +226,7 @@ async function fetchCDXData(username, retries = 2) {
 function dedupeCaptures(captures) {
   const byTweet = new Map();
   for (const cap of captures) {
-    const match = cap.url.match(/\/status\/(\d+)/);
-    const id = match ? match[1] : cap.url;
+    const id = statusId(cap.url) || cap.url;
     const existing = byTweet.get(id);
     if (!existing || cap.timestamp > existing.timestamp) {
       byTweet.set(id, cap);
@@ -211,16 +243,16 @@ function dedupeCaptures(captures) {
 async function getOrderedCaptures(username) {
   const cached = captureCache.get(username);
   if (cached && cached.expires > Date.now()) {
-    return cached.captures;
+    return { captures: cached.captures, complete: cached.complete !== false };
   }
 
-  const data = await fetchCDXData(username);
+  const { rows: data, complete } = await fetchCDXData(username);
   const headers = data[0];
   const urlIdx = headers.indexOf('original');
   const tsIdx = headers.indexOf('timestamp');
 
   const captures = data.slice(1)
-    .filter(row => row[urlIdx] && row[urlIdx].includes('/status/'))
+    .filter(row => statusId(row[urlIdx]))
     .map(row => ({ url: row[urlIdx], timestamp: row[tsIdx] }));
 
   console.log(`Found ${captures.length} captures for @${username}`);
@@ -229,8 +261,8 @@ async function getOrderedCaptures(username) {
   const ordered = dedupeCaptures(captures).reverse();
   console.log(`Deduped to ${ordered.length} unique tweets for @${username}`);
 
-  captureCache.set(username, { captures: ordered, expires: Date.now() + CAPTURE_CACHE_TTL_MS });
-  return ordered;
+  captureCache.set(username, { captures: ordered, complete, expires: Date.now() + CAPTURE_CACHE_TTL_MS });
+  return { captures: ordered, complete };
 }
 
 // Helper: build a Wayback URL that serves the raw archived image bytes.
@@ -858,14 +890,27 @@ app.get('/api/tweets/stream/:username', async (req, res) => {
 
   try {
     // Full newest-first tweet list (cached); page N is a slice of it.
-    const ordered = await getOrderedCaptures(username);
+    const { captures: ordered, complete } = await getOrderedCaptures(username);
+    let era = eraForCaptures(ordered, { complete });
+    if (!era.determined) {
+      try {
+        const sample = await fetchNewestCaptureSample(username);
+        const sampled = eraForCaptures(sample, { complete: true });
+        if (sampled.determined) {
+          console.log(`Era for @${username} taken from the ${sample.length} newest captures (${sampled.id}, ${sampled.postedAt})`);
+          era = sampled;
+        }
+      } catch (err) {
+        console.log(`Newest-capture era sample failed for @${username}: ${err.message}`);
+      }
+    }
     const total = ordered.length;
     const { start, end } = pageRange(page);
     const pageCaptures = ordered.slice(start, end);
     const hasMore = end < total;
 
     // Tell the client up front how big this page is and whether more exist.
-    sendEvent('meta', { total, page, hasMore, count: pageCaptures.length });
+    sendEvent('meta', { total, page, hasMore, count: pageCaptures.length, era });
     sendEvent('progress', { total: pageCaptures.length, loaded: 0 });
 
     // Tweet-derived profile fallback, sent per-field as soon as the first tweet
@@ -986,14 +1031,14 @@ app.get('/api/tweets/:username', async (req, res) => {
   // Create a promise for this request
   const requestPromise = (async () => {
     try {
-      const data = await fetchCDXData(username);
+      const { rows: data } = await fetchCDXData(username);
       
       const headers = data[0];
       const urlIdx = headers.indexOf('original');
       const tsIdx = headers.indexOf('timestamp');
       
       const captures = data.slice(1)
-        .filter(row => row[urlIdx] && row[urlIdx].includes('/status/'))
+        .filter(row => statusId(row[urlIdx]))
         .map(row => ({
           url: row[urlIdx],
           timestamp: row[tsIdx],
