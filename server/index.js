@@ -22,11 +22,10 @@ function pageRange(page) {
   return { start, end: start + sizeForPage(page) };
 }
  
-// Cache of deduped, newest-first captures per username so paging through a
-// timeline doesn't re-hit the CDX API on every page. The slow part (snapshot
-// fetches) still runs per page; this just avoids re-discovering the tweet list.
-const CAPTURE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
-const captureCache = new Map(); // username -> { captures: [...], expires: number }
+// Parsed timeline per username. Paging and the profile request share it, so a
+// scroll or a repeat search does not hit the archive again.
+const ACCOUNT_TTL_MS = 10 * 60 * 1000;
+const accounts = new Map(); // lowercase username -> account state
 
 // Cache of fully parsed tweets keyed by snapshot URL. Archived tweets never
 // change, so once we've fetched + scraped a snapshot we can serve it from
@@ -106,131 +105,490 @@ function parseWaybackTimestamp(waybackTs) {
   return `${year}-${month}-${day}T${hour}:${minute}:${second}Z`;
 }
 
-// Helper: fetch a single CDX URL. Rejects on empty/garbage payloads so that a
-// fast-but-empty response can't "win" the Promise.any race below over a slower
-// response that actually has captures.
-async function fetchCDXUrl(cdxUrl, signal) {
-  const { data } = await axios.get(cdxUrl, {
-    timeout: 15000, // ceiling, not a floor: the winner usually returns in ~2s
-    signal,
-    headers: { 'User-Agent': 'Mozilla/5.0 (compatible; WaybackBot/1.0)' },
+const CDX_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (compatible; WaybackBot/1.0)',
+  Accept: 'application/json',
+};
+
+// One CDX request at a time. Overlapping index queries were coming back 503.
+let cdxChain = Promise.resolve();
+function withCdxLock(fn) {
+  const run = cdxChain.then(fn, fn);
+  cdxChain = run.then(() => {}, () => {});
+  return run;
+}
+
+function isTimeout(err) {
+  if (!err) return false;
+  return err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT' || /timeout/i.test(err.message || '');
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// Single exact-match CDX lookup. Empty is a normal miss (returns []), not a
+// failure worth retrying. Transport errors and 429/503/504 retry once.
+async function cdxLookup(params, timeoutMs = 12000) {
+  const attempt = () => withCdxLock(async () => {
+    const u = new URL('https://web.archive.org/cdx/search/cdx');
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') u.searchParams.set(k, String(v));
+    }
+    const res = await axios.get(u.toString(), {
+      timeout: timeoutMs,
+      headers: CDX_HEADERS,
+      validateStatus: () => true,
+    });
+    if (res.status === 429 || res.status === 503 || res.status === 504) {
+      const err = new Error(`CDX HTTP ${res.status}`);
+      err.response = { status: res.status };
+      throw err;
+    }
+    if (res.status !== 200 || !Array.isArray(res.data)) {
+      const err = new Error(`CDX HTTP ${res.status}`);
+      err.response = { status: res.status };
+      throw err;
+    }
+    if (res.data.length <= 1) return [];
+    const header = res.data[0];
+    const urlIdx = header.indexOf('original');
+    const tsIdx = header.indexOf('timestamp');
+    if (urlIdx < 0 || tsIdx < 0) return [];
+    return res.data.slice(1)
+      .map(row => ({ url: row[urlIdx], timestamp: row[tsIdx] }))
+      .filter(c => c.url && c.timestamp);
   });
-  if (!Array.isArray(data) || data.length <= 1) {
-    throw new Error('empty CDX result');
-  }
-  return data;
-}
 
-// Race a group of CDX URLs: the first VALID response wins and the slower
-// siblings are aborted immediately, so a single slow/stalled variant can't gate
-// the whole load. Only fires a couple of requests to the lightweight index
-// endpoint, and cancels the loser — so this stays well clear of the snapshot
-// concurrency that has previously gotten us rate-limited.
-async function raceCDXUrls(cdxUrls) {
-  const controllers = cdxUrls.map(() => new AbortController());
-  const requests = cdxUrls.map((url, i) => fetchCDXUrl(url, controllers[i].signal));
   try {
-    return await Promise.any(requests);
-  } finally {
-    // Cancel any still-in-flight siblings (no-op once they've settled). Promise.any
-    // already attaches reject handlers to every input, so the aborted losers won't
-    // surface as unhandled rejections.
-    controllers.forEach(c => c.abort());
+    return await attempt();
+  } catch (err) {
+    const status = err.response && err.response.status;
+    const retryable = isTimeout(err) || isBlockError(err) || status === 429 || status === 503 || status === 504;
+    if (!retryable) throw err;
+    console.log(`CDX lookup failed (${err.message}), retrying once`);
+    await sleep(1500);
+    return attempt();
   }
 }
 
-// Promise.any throws an AggregateError bundling every variant's failure; flatten
-// it to a readable one-liner for logs.
-function cdxErrorSummary(err) {
-  if (err && Array.isArray(err.errors)) {
-    return err.errors.map(e => e.message).join('; ');
+// How many profile-timeline pages we'll download for one account. Each page
+// already contains the tweet text, so this replaces a fan-out of status fetches.
+const MAX_SNAPSHOT_FETCHES = 6;
+const SNAPSHOT_PAGE = 8;
+
+function getAccount(username) {
+  const key = username.toLowerCase();
+  let state = accounts.get(key);
+  if (!state || state.expires <= Date.now()) {
+    state = {
+      key,
+      username,
+      expires: Date.now() + ACCOUNT_TTL_MS,
+      tweets: [],
+      ids: new Set(),
+      profile: {},
+      snapshots: [],
+      seenTs: new Set(),
+      snapIdx: 0,
+      fetchCount: 0,
+      cdxCount: 0,
+      nextTo: null, // filled on first use, after PROFILE_CLASSIC_CUTOFF exists
+      classicExhausted: false,
+      modernTried: false,
+      repliesTried: false,
+      statusTried: false,
+      exhausted: false,
+      blocked: false,
+      chain: Promise.resolve(),
+    };
+    accounts.set(key, state);
   }
-  return err.message;
+  return state;
 }
 
-// Helper: fetch CDX data with retries.
-//
-// NOTE: we deliberately do NOT use `collapse=urlkey` here. It makes Wayback
-// group/scan the whole result set server-side, which routinely exceeds our
-// timeout. Deduplication is instead done in `dedupeCaptures`.
-//
-// The plain query is the fast, complete one (~2s) and the `fl=original,timestamp`
-// variant is actually SLOWER server-side despite a smaller payload, so instead
-// of trusting one order we race them and take whichever responds first. The
-// `limit=` variants are a last-resort fallback only: `limit` returns OLDEST-first
-// up to the cap, so they can truncate prolific accounts and must not win normally.
-async function fetchCDXData(username, retries = 2) {
-  const base = `https://web.archive.org/cdx/search/cdx?url=twitter.com/${username}/status/*&output=json&filter=statuscode:200`;
-  const primary = [base, `${base}&fl=original,timestamp`];
-  const fallback = [`${base}&limit=1000`, `${base}&limit=500`];
+function enqueueAccount(state, fn) {
+  const run = state.chain.then(fn, fn);
+  state.chain = run.then(() => {}, () => {});
+  return run;
+}
 
-  for (let attempt = 0; attempt < retries; attempt++) {
-    for (const group of [primary, fallback]) {
-      try {
-        const data = await raceCDXUrls(group);
-        console.log(`Successfully fetched ${data.length - 1} captures from CDX API`);
-        return data;
-      } catch (err) {
-        console.log(`CDX attempt ${attempt + 1} round failed: ${cdxErrorSummary(err)}`);
+function statusIdFromUrl(url) {
+  const m = String(url || '').match(/\/status(?:es)?\/(\d+)(?:[/?#]|$)/i);
+  return m ? m[1] : null;
+}
+
+// One second before a Wayback timestamp, so an inclusive `to=` query doesn't
+// return the same day again.
+function stampOffset(ts, deltaMs) {
+  const iso = parseWaybackTimestamp(ts);
+  if (!iso) return ts;
+  const d = new Date(new Date(iso).getTime() + deltaMs);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}`;
+}
+
+function stampBefore(ts) {
+  return stampOffset(ts, -1000);
+}
+
+function takeFreshSnapshots(state, rows) {
+  const fresh = [];
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (!row.timestamp || state.seenTs.has(row.timestamp)) continue;
+    state.seenTs.add(row.timestamp);
+    fresh.push(row);
+  }
+  return fresh;
+}
+
+async function trackedCdx(state, params, timeoutMs) {
+  state.cdxCount++;
+  return cdxLookup(params, timeoutMs);
+}
+
+// Queue more profile-timeline captures, newest first. Exact-URL CDX (one
+// urlkey) returns in well under a second; a `status/*` prefix scan does not.
+async function bufferSnapshots(state) {
+  if (state.snapIdx < state.snapshots.length || state.exhausted) return;
+
+  try {
+    if (!state.classicExhausted) {
+      const to = state.nextTo || PROFILE_CLASSIC_CUTOFF;
+      const rows = await trackedCdx(state, {
+        url: `twitter.com/${state.username}`,
+        matchType: 'exact',
+        output: 'json',
+        fl: 'original,timestamp',
+        filter: 'statuscode:200',
+        collapse: 'timestamp:8',
+        to,
+        limit: `-${SNAPSHOT_PAGE}`,
+      });
+      const fresh = takeFreshSnapshots(state, rows);
+      if (fresh.length) {
+        state.snapshots.push(...fresh);
+        state.nextTo = stampBefore(fresh[fresh.length - 1].timestamp);
+        return;
+      }
+      state.classicExhausted = true;
+    }
+
+    if (!state.repliesTried) {
+      state.repliesTried = true;
+      const rows = await trackedCdx(state, {
+        url: `twitter.com/${state.username}/with_replies`,
+        matchType: 'exact',
+        output: 'json',
+        fl: 'original,timestamp',
+        filter: 'statuscode:200',
+        collapse: 'timestamp:6',
+        to: PROFILE_CLASSIC_CUTOFF,
+        limit: '-4',
+      });
+      const fresh = takeFreshSnapshots(state, rows);
+      if (fresh.length) {
+        state.snapshots.push(...fresh);
+        return;
       }
     }
-    // Back off before the next full retry (skip after the last attempt).
-    if (attempt < retries - 1) {
-      await new Promise(resolve => setTimeout(resolve, 2000));
-    }
-  }
 
-  throw new Error('All CDX API attempts failed');
+    if (!state.modernTried) {
+      state.modernTried = true;
+      const rows = await trackedCdx(state, {
+        url: `twitter.com/${state.username}`,
+        matchType: 'exact',
+        output: 'json',
+        fl: 'original,timestamp',
+        filter: 'statuscode:200',
+        collapse: 'timestamp:8',
+        from: PROFILE_CLASSIC_CUTOFF,
+        limit: '-4',
+      });
+      const fresh = takeFreshSnapshots(state, rows);
+      if (fresh.length) {
+        state.snapshots.push(...fresh);
+        return;
+      }
+    }
+
+    state.exhausted = true;
+  } catch (err) {
+    console.log(`Timeline index failed for @${state.username}: ${err.message}`);
+    if (isBlockError(err) || isTimeout(err) || (err.response && (err.response.status === 429 || err.response.status === 503 || err.response.status === 504))) {
+      state.blocked = true;
+    }
+    state.exhausted = true;
+  }
 }
 
-// Helper: collapse multiple archived captures of the same tweet down to a
-// single capture, keeping the newest snapshot. Wayback re-crawls the same tweet
-// many times, so without this we waste fetches re-scraping identical tweets and
-// can surface duplicates in the UI. `collapse=urlkey` already does this
-// server-side, but this is a guaranteed safety net if that param misbehaves or
-// a fallback URL without collapse is used. Returns captures sorted oldest ->
-// newest so a trailing slice() keeps the most recent unique tweets.
-function dedupeCaptures(captures) {
-  const byTweet = new Map();
+function mergeProfile(state, profile) {
+  if (!profile) return;
+  for (const f of PROFILE_FIELDS) {
+    if (!state.profile[f] && profile[f]) state.profile[f] = profile[f];
+  }
+}
+
+function rememberTweet(state, tweet) {
+  if (!tweet || !tweet.id || state.ids.has(tweet.id)) return false;
+  if (!tweet.text || !tweet.timestamp) return false;
+  state.ids.add(tweet.id);
+  state.tweets.push(tweet);
+  return true;
+}
+
+function sortTweetsNewest(state) {
+  state.tweets.sort((a, b) => (a.timestamp < b.timestamp ? 1 : a.timestamp > b.timestamp ? -1 : 0));
+}
+
+// Tweets from a classic profile (or with_replies) timeline page. The HTML
+// already has the text, time, and media, so we don't fetch each status URL.
+function extractTweetsFromProfileHtml(html, username, waybackTimestamp) {
+  const $ = cheerio.load(html);
+  const handle = String(username || '').toLowerCase();
+  const profile = extractProfileFromSnapshot($, waybackTimestamp);
+  const tweets = [];
+
+  $('.js-stream-tweet').each((_, el) => {
+    const $el = $(el);
+    const permalink = $el.attr('data-permalink-path') || '';
+    const retweetId = $el.attr('data-retweet-id') || '';
+    const retweeter = String($el.attr('data-retweeter') || '').toLowerCase();
+    const author = String($el.attr('data-screen-name') || '').replace(/^@/, '');
+    const ownPermalink = permalink.toLowerCase().startsWith(`/${handle}/status/`);
+    const ownRetweet = Boolean(retweetId) && retweeter === handle;
+    if (!ownPermalink && !ownRetweet) return;
+
+    const id = ownRetweet && !ownPermalink ? retweetId : statusIdFromUrl(permalink);
+    if (!id) return;
+
+    let textEl = $el.find('.js-tweet-text').filter((__, n) => $(n).closest('.QuoteTweet').length === 0).first();
+    if (!textEl.length) textEl = $el.find('.tweet-text').first();
+    let text = stripSurroundingQuotes(decodeEntities(textEl.text().replace(/\s+/g, ' ').trim()));
+    if (ownRetweet && !ownPermalink && text) text = `RT @${author}: ${text}`;
+
+    const ms = $el.find('[data-time-ms]').first().attr('data-time-ms');
+    const secs = $el.find('[data-time]').first().attr('data-time');
+    let timestamp = '';
+    if (ms && !Number.isNaN(Number(ms))) timestamp = new Date(Number(ms)).toISOString();
+    else if (secs && !Number.isNaN(Number(secs))) timestamp = new Date(Number(secs) * 1000).toISOString();
+    if (!timestamp) timestamp = parseWaybackTimestamp(waybackTimestamp) || '';
+    if (!text || !timestamp || Number.isNaN(new Date(timestamp).getTime())) return;
+
+    const inReplyId = $el.attr('data-in-reply-to-status-id') || $el.attr('data-in-reply-to-status-id-str') || '';
+    const replyFlag = String($el.attr('data-is-reply-to') || '');
+    const replyCtx = $el.find('.ReplyingToContextBelowAuthor').first().text().trim();
+    let isReply = false;
+    let replyingTo = '';
+    if (inReplyId || replyFlag === 'true') isReply = true;
+    if (/replying to/i.test(replyCtx)) {
+      isReply = true;
+      replyingTo = replyCtx.replace(/replying to/i, '').replace(/\s+/g, ' ').trim();
+    }
+    const leadingMentions = (text.match(/^(?:@\w{1,15}\s+)+/) || [''])[0].trim();
+    if (leadingMentions && !ownRetweet) {
+      isReply = true;
+      if (!replyingTo) replyingTo = leadingMentions;
+    }
+
+    const archiveUrl = `https://web.archive.org/web/${waybackTimestamp}/https://twitter.com/${handle}/status/${id}`;
+    const rich = collectRichContent($, $el, waybackTimestamp, archiveUrl, id, false);
+
+    tweets.push({
+      id,
+      text,
+      timestamp,
+      isReply,
+      replyingTo,
+      media: rich.media,
+      quote: rich.quote,
+      archiveUrl,
+      displayName: String($el.attr('data-name') || '').trim(),
+    });
+  });
+
+  return { profile, tweets };
+}
+
+async function fetchTimelineHtml(cap) {
+  const snapshotUrl = `https://web.archive.org/web/${cap.timestamp}id_/${cap.url}`;
+  const res = await axios.get(snapshotUrl, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    timeout: 20000,
+    responseType: 'text',
+    transformResponse: [data => data],
+    validateStatus: () => true,
+  });
+  if (res.status === 429 || res.status === 503 || res.status === 504) {
+    const err = new Error(`snapshot HTTP ${res.status}`);
+    err.response = { status: res.status };
+    throw err;
+  }
+  if (res.status !== 200) {
+    const err = new Error(`snapshot HTTP ${res.status}`);
+    throw err;
+  }
+  return typeof res.data === 'string' ? res.data : String(res.data ?? '');
+}
+
+// Last resort when timeline pages have no tweets (React shells, or a profile
+// that was never archived). One prefix query, no parallel variants.
+async function mergeStatusFallback(state, minTweets, isAborted) {
+  state.statusTried = true;
+  let rows = [];
+  try {
+    rows = await trackedCdx(state, {
+      url: `twitter.com/${state.username}/status`,
+      matchType: 'prefix',
+      output: 'json',
+      fl: 'original,timestamp',
+      filter: 'statuscode:200',
+      limit: '40',
+    }, 18000);
+  } catch (err) {
+    console.log(`Status CDX fallback failed for @${state.username}: ${err.message}`);
+    state.exhausted = true;
+    return;
+  }
+
+  const captures = [];
+  const seen = new Set();
+  const own = new RegExp(`/${state.username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/status(?:es)?/(\\d+)(?:[/?#]|$)`, 'i');
+  for (const row of rows) {
+    const m = String(row.url || '').match(own);
+    if (!m) continue;
+    const id = m[1];
+    if (seen.has(id) || state.ids.has(id)) continue;
+    seen.add(id);
+    captures.push({ id, url: row.url, timestamp: row.timestamp });
+  }
+  // Positive `limit` is oldest-first. Walk from the end so higher ids go first.
+  captures.reverse();
+
+  let fetched = 0;
   for (const cap of captures) {
-    const match = cap.url.match(/\/status\/(\d+)/);
-    const id = match ? match[1] : cap.url;
-    const existing = byTweet.get(id);
-    if (!existing || cap.timestamp > existing.timestamp) {
-      byTweet.set(id, cap);
+    if (state.tweets.length >= minTweets || fetched >= 10) break;
+    if (isAborted && isAborted()) return;
+    fetched++;
+    const snapshotUrl = `https://web.archive.org/web/${cap.timestamp}id_/${cap.url}`;
+    try {
+      const tweet = await limit.run(() => getTweet(snapshotUrl, cap.timestamp));
+      if (!tweet || !tweet.text || !tweet.timestamp) continue;
+      rememberTweet(state, {
+        id: cap.id,
+        text: tweet.text,
+        timestamp: tweet.timestamp,
+        isReply: !!tweet.isReply,
+        replyingTo: tweet.replyingTo || '',
+        media: tweet.media || [],
+        quote: tweet.quote || null,
+        archiveUrl: `https://web.archive.org/web/${cap.timestamp}/${cap.url}`,
+        displayName: tweet.displayName || '',
+      });
+      if (tweet.profile) mergeProfile(state, tweet.profile);
+      if (!state.profile.displayName && tweet.displayName) state.profile.displayName = tweet.displayName;
+      if (!state.profile.avatarUrl && tweet.avatarUrl && !tweet.isReply) state.profile.avatarUrl = tweet.avatarUrl;
+    } catch (err) {
+      if (isBlockError(err)) {
+        state.blocked = true;
+        break;
+      }
     }
   }
-  // Wayback timestamps are zero-padded YYYYMMDDhhmmss strings, so lexical
-  // comparison is equivalent to chronological order.
-  return [...byTweet.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  sortTweetsNewest(state);
+  state.exhausted = true;
+  console.log(`Status fallback for @${state.username}: ${fetched} snapshot fetches, ${state.tweets.length} tweets`);
 }
 
-// Returns the full, deduped, NEWEST-FIRST list of captures for a username,
-// fetching from the CDX API only when not cached. This is the source of truth
-// for pagination: page N is a slice of this list.
-async function getOrderedCaptures(username) {
-  const cached = captureCache.get(username);
-  if (cached && cached.expires > Date.now()) {
-    return cached.captures;
-  }
+// Fetch archived timeline pages until we have at least `minTweets` (or we run
+// out of budget). Callers share one queue per account.
+async function extendTimeline(username, minTweets, isAborted, onProgress) {
+  const state = getAccount(username);
+  return enqueueAccount(state, async () => {
+    while (state.tweets.length < minTweets && state.fetchCount < MAX_SNAPSHOT_FETCHES && !state.blocked) {
+      if (isAborted && isAborted()) return state;
+      await bufferSnapshots(state);
+      if (state.snapIdx >= state.snapshots.length) {
+        if (state.exhausted) break;
+        continue;
+      }
+      const cap = state.snapshots[state.snapIdx++];
+      state.fetchCount++;
+      let html = '';
+      try {
+        await sleep(40);
+        html = await fetchTimelineHtml(cap);
+      } catch (err) {
+        console.log(`Timeline snapshot ${cap.timestamp} failed: ${err.message}`);
+        if (isBlockError(err)) {
+          state.blocked = true;
+          break;
+        }
+        continue;
+      }
+      const parsed = extractTweetsFromProfileHtml(html, state.username, cap.timestamp);
+      mergeProfile(state, parsed.profile);
+      let added = 0;
+      for (const tweet of parsed.tweets) {
+        if (rememberTweet(state, tweet)) added++;
+      }
+      if (!state.profile.displayName) {
+        const named = parsed.tweets.find(t => t.displayName && !/^RT @/i.test(t.text));
+        if (named) state.profile.displayName = named.displayName;
+      }
+      sortTweetsNewest(state);
+      console.log(`@${state.username} ${cap.timestamp}: +${added} tweets (total ${state.tweets.length}, html ${state.fetchCount}, cdx ${state.cdxCount})`);
+      // Adjacent days usually archive the same timeline. A page that adds
+      // nothing means the next couple of weeks will too, so skip them.
+      if (added === 0 && state.tweets.length > 0) {
+        const cutoff = stampOffset(cap.timestamp, -14 * 24 * 60 * 60 * 1000);
+        while (state.snapIdx < state.snapshots.length && state.snapshots[state.snapIdx].timestamp >= cutoff) {
+          state.snapIdx++;
+        }
+        if (!state.classicExhausted && (!state.nextTo || state.nextTo > cutoff)) state.nextTo = cutoff;
+      }
+      if (!state.repliesTried && state.tweets.length < minTweets) {
+        state.repliesTried = true;
+        try {
+          const rows = await trackedCdx(state, {
+            url: `twitter.com/${state.username}/with_replies`,
+            matchType: 'exact',
+            output: 'json',
+            fl: 'original,timestamp',
+            filter: 'statuscode:200',
+            collapse: 'timestamp:6',
+            to: PROFILE_CLASSIC_CUTOFF,
+            limit: '-4',
+          });
+          const fresh = takeFreshSnapshots(state, rows);
+          if (fresh.length) state.snapshots.splice(state.snapIdx, 0, ...fresh);
+        } catch (err) {
+          console.log(`with_replies lookup failed for @${state.username}: ${err.message}`);
+        }
+      }
+      if (onProgress) onProgress(state);
+    }
+    // A prefix scan is the slow path. Only use it when timeline pages existed
+    // but none of them contained tweets (React shells). An empty index means
+    // the account was not archived; don't spend a long CDX call to confirm.
+    if (state.tweets.length === 0 && state.fetchCount > 0 && !state.statusTried && !state.blocked && !(isAborted && isAborted())) {
+      await mergeStatusFallback(state, minTweets, isAborted);
+      if (onProgress) onProgress(state);
+    }
+    if (state.fetchCount >= MAX_SNAPSHOT_FETCHES && state.snapIdx >= state.snapshots.length && state.classicExhausted && state.repliesTried && state.modernTried) {
+      state.exhausted = true;
+    }
+    return state;
+  });
+}
 
-  const data = await fetchCDXData(username);
-  const headers = data[0];
-  const urlIdx = headers.indexOf('original');
-  const tsIdx = headers.indexOf('timestamp');
-
-  const captures = data.slice(1)
-    .filter(row => row[urlIdx] && row[urlIdx].includes('/status/'))
-    .map(row => ({ url: row[urlIdx], timestamp: row[tsIdx] }));
-
-  console.log(`Found ${captures.length} captures for @${username}`);
-
-  // dedupeCaptures returns oldest->newest; reverse so page 0 is the newest tweets.
-  const ordered = dedupeCaptures(captures).reverse();
-  console.log(`Deduped to ${ordered.length} unique tweets for @${username}`);
-
-  captureCache.set(username, { captures: ordered, expires: Date.now() + CAPTURE_CACHE_TTL_MS });
-  return ordered;
+function timelineHasMore(state, end) {
+  if (state.tweets.length > end) return true;
+  if (state.blocked) return false;
+  if (state.fetchCount >= MAX_SNAPSHOT_FETCHES) return false;
+  if (state.snapIdx < state.snapshots.length) return true;
+  return !state.exhausted;
 }
 
 // Helper: build a Wayback URL that serves the raw archived image bytes.
@@ -274,6 +632,167 @@ function isBlockError(err) {
 }
 
 // Helper: fetch and extract tweet content + author identity from a Wayback snapshot
+// Photos, video, cards, and quote tweets inside `scope`. `pageLevel` is for a
+// permalink document: meta tags and the React <article> quote live on the
+// page, not on each row of a profile timeline.
+function collectRichContent($, scope, waybackTimestamp, archivedPageUrl, currentId, pageLevel) {
+  const media = [];
+  const seenMedia = new Set();
+  const pushMedia = (item) => {
+    const key = item.src || item.poster;
+    if (!key || seenMedia.has(key)) return;
+    seenMedia.add(key);
+    media.push(item);
+  };
+
+  scope
+    .find('.AdaptiveMedia-photoContainer img, .js-adaptive-photo img, .media-thumbnail img')
+    .each((i, el) => {
+      const src = $(el).attr('src') || $(el).attr('data-image-url') || '';
+      if (src && /pbs\.twimg\.com/.test(src) && !/profile_images/.test(src)) {
+        pushMedia({ type: 'photo', src: archiveImageUrl(src, waybackTimestamp) });
+      }
+    });
+
+  scope.find('video').each((i, el) => {
+    const poster = $(el).attr('poster') || '';
+    const src = $(el).attr('src') || $(el).find('source').first().attr('src') || '';
+    const isGif = /tweet_video/.test(src) || $(el).closest('.PlayableMedia--gif').length > 0;
+    pushMedia({
+      type: isGif ? 'gif' : 'video',
+      src: src ? archiveMediaUrl(src, waybackTimestamp) : null,
+      poster: poster ? archiveImageUrl(poster, waybackTimestamp) : '',
+      href: archivedPageUrl,
+    });
+  });
+
+  scope
+    .find('.PlayableMedia-player, .AdaptiveMedia-videoContainer .AdaptiveMedia-video')
+    .each((i, el) => {
+      const poster = backgroundImageUrl($(el).attr('style'));
+      if (!poster) return;
+      const isGif = $(el).closest('.PlayableMedia--gif').length > 0;
+      pushMedia({
+        type: isGif ? 'gif' : 'video',
+        src: null,
+        poster: archiveImageUrl(poster, waybackTimestamp),
+        href: archivedPageUrl,
+      });
+    });
+
+  if (pageLevel && media.length === 0) {
+    const ogImage = $('meta[property="og:image"]').attr('content')
+      || $('meta[name="twitter:image"]').attr('content') || '';
+    const playerStream = $('meta[name="twitter:player:stream"]').attr('content')
+      || $('meta[property="og:video:url"]').attr('content')
+      || $('meta[property="og:video:secure_url"]').attr('content') || '';
+    const ogIsVideoThumb = /ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb/.test(ogImage);
+    if (playerStream || ogIsVideoThumb) {
+      pushMedia({
+        type: 'video',
+        src: playerStream ? archiveMediaUrl(playerStream, waybackTimestamp) : null,
+        poster: ogImage ? archiveImageUrl(ogImage, waybackTimestamp) : '',
+        href: archivedPageUrl,
+      });
+    } else if (/pbs\.twimg\.com\/media/.test(ogImage)) {
+      pushMedia({ type: 'photo', src: archiveImageUrl(ogImage, waybackTimestamp) });
+    }
+  }
+
+  scope
+    .find('.card2, .js-macaw-cards-iframe-container, [data-card2-name], [data-card-name]')
+    .each((i, el) => {
+      const $el = $(el);
+      const cardName = ($el.attr('data-card2-name') || $el.attr('data-card-name') || '').toLowerCase();
+      if (/poll/.test(cardName)) return;
+      let href = $el.attr('data-card-url') || $el.attr('data-card-href') || '';
+      if (/^card:\/\//i.test(href)) href = '';
+      const title = $el.find('.card2-text, .SummaryCard-title, [class*="title"]').first().text().trim();
+      const description = $el.find('.SummaryCard-description, [class*="description"]').first().text().trim();
+      const imgSrc = $el.find('img').first().attr('src')
+        || backgroundImageUrl($el.find('[style*="background-image"]').first().attr('style'));
+      if (!href && !title && !imgSrc) return;
+      media.push({
+        type: 'card',
+        href,
+        title,
+        description,
+        image: imgSrc && /twimg\.com/.test(imgSrc) ? archiveImageUrl(imgSrc, waybackTimestamp) : imgSrc,
+      });
+    });
+
+  let quote = null;
+  const qEl = scope.find('.QuoteTweet, .QuoteTweet-innerContainer').first();
+  if (qEl.length) {
+    const href = scope.find('a.QuoteTweet-link').attr('href') || '';
+    const url = href ? `https://twitter.com${href}` : '';
+    const qName = qEl.find('.QuoteTweet-fullname').first().text().trim();
+    const qHandle = qEl.find('.QuoteTweet-screenname, .username').first().text().trim();
+    const qText = decodeEntities(qEl.find('.QuoteTweet-text').first().text().trim())
+      .replace(/\s*(?:https?:\/\/t\.co\/\w+|pic\.twitter\.com\/\w+)\s*$/i, '')
+      .trim();
+    let qImg = '';
+    qEl.find('img').each((i, el) => {
+      const src = $(el).attr('src') || '';
+      if (!qImg && /pbs\.twimg\.com\/media/.test(src)) qImg = src;
+    });
+    if (qName || qText) {
+      quote = {
+        available: true,
+        name: qName,
+        handle: qHandle,
+        text: qText,
+        image: qImg ? archiveImageUrl(qImg, waybackTimestamp) : '',
+        url,
+      };
+    } else {
+      quote = { available: false, url };
+    }
+  }
+
+  if (!quote && pageLevel) {
+    $('article').each((i, art) => {
+      if (quote) return;
+      const $art = $(art);
+      if (currentId && $art.find(`a[href*="/status/${currentId}"]`).length === 0) return;
+      if ($art.find('[data-testid="tweetText"]').length < 2) return;
+      let qHandle = '', qId = '', flEl = null;
+      $art.find('a[href*="/status/"]').each((j, a) => {
+        if (qId) return;
+        const m = ($(a).attr('href') || '').match(/^\/([^/]+)\/status\/(\d+)/);
+        if (m && m[2] !== currentId) { qHandle = m[1]; qId = m[2]; flEl = $(a); }
+      });
+      if (!qId || !flEl) return;
+      let box = flEl;
+      for (let k = 0; k < 12; k++) {
+        box = box.parent();
+        if (!box || !box.get(0)) { box = null; break; }
+        if (box.find('[data-testid="tweetText"]').length) break;
+      }
+      if (!box || !box.get(0)) return;
+      const qText = decodeEntities(box.find('[data-testid="tweetText"]').first().text().trim());
+      const qName = box.find(`a[href="/${qHandle}"]`).first().text().trim();
+      let qImg = '';
+      box.find('img').each((j, el) => {
+        const src = $(el).attr('src') || '';
+        if (!qImg && /pbs\.twimg\.com\/media/.test(src)) qImg = src;
+      });
+      if (qText || qName) {
+        quote = {
+          available: true,
+          name: qName,
+          handle: '@' + qHandle,
+          text: qText,
+          image: qImg ? archiveImageUrl(qImg, waybackTimestamp) : '',
+          url: `https://twitter.com/${qHandle}/status/${qId}`,
+        };
+      }
+    });
+  }
+
+  return { media, quote };
+}
+
 async function extractTweetFromSnapshot(snapshotUrl, waybackTimestamp) {
   const empty = {
     isReply: false,
@@ -412,192 +931,8 @@ async function extractTweetFromSnapshot(snapshotUrl, waybackTimestamp) {
     // The archived page URL (without the `id_` raw modifier), used as the
     // click-through fallback for media we can't play inline.
     const archivedPageUrl = snapshotUrl.replace(/(\/web\/\d+)id_\//, '$1/');
-
-    // --- in-tweet media (photos, video, GIFs) ---
-    // Each item is { type, src, poster?, href? }. `src` may be null for video
-    // whose stream Wayback never captured — the client then shows the poster
-    // as a thumbnail linking to the archived tweet.
-    const media = [];
-    const seenMedia = new Set();
-    const pushMedia = (item) => {
-      const key = item.src || item.poster;
-      if (!key || seenMedia.has(key)) return;
-      seenMedia.add(key);
-      media.push(item);
-    };
     const scope = permalinkTweet.length ? permalinkTweet : $.root();
-
-    // Photos
-    scope
-      .find('.AdaptiveMedia-photoContainer img, .js-adaptive-photo img, .media-thumbnail img')
-      .each((i, el) => {
-        const src = $(el).attr('src') || $(el).attr('data-image-url') || '';
-        if (src && /pbs\.twimg\.com/.test(src) && !/profile_images/.test(src)) {
-          pushMedia({ type: 'photo', src: archiveImageUrl(src, waybackTimestamp) });
-        }
-      });
-
-    // Native <video>/<source> elements (when the archived HTML actually
-    // contains the stream rather than lazy-loading it).
-    scope.find('video').each((i, el) => {
-      const poster = $(el).attr('poster') || '';
-      const src = $(el).attr('src') || $(el).find('source').first().attr('src') || '';
-      const isGif = /tweet_video/.test(src) || $(el).closest('.PlayableMedia--gif').length > 0;
-      pushMedia({
-        type: isGif ? 'gif' : 'video',
-        src: src ? archiveMediaUrl(src, waybackTimestamp) : null,
-        poster: poster ? archiveImageUrl(poster, waybackTimestamp) : '',
-        href: archivedPageUrl,
-      });
-    });
-
-    // Playable-media containers where the stream is loaded via API (not in the
-    // HTML) — recover at least the poster from the container's background-image.
-    scope
-      .find('.PlayableMedia-player, .AdaptiveMedia-videoContainer .AdaptiveMedia-video')
-      .each((i, el) => {
-        const poster = backgroundImageUrl($(el).attr('style'));
-        if (!poster) return;
-        const isGif = $(el).closest('.PlayableMedia--gif').length > 0;
-        pushMedia({
-          type: isGif ? 'gif' : 'video',
-          src: null,
-          poster: archiveImageUrl(poster, waybackTimestamp),
-          href: archivedPageUrl,
-        });
-      });
-
-    // Meta-tag fallback: text-only DOM but a player/video card in the head.
-    const ogImage = $('meta[property="og:image"]').attr('content')
-      || $('meta[name="twitter:image"]').attr('content') || '';
-    if (media.length === 0) {
-      const playerStream = $('meta[name="twitter:player:stream"]').attr('content')
-        || $('meta[property="og:video:url"]').attr('content')
-        || $('meta[property="og:video:secure_url"]').attr('content') || '';
-      const ogIsVideoThumb = /ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb/.test(ogImage);
-      if (playerStream || ogIsVideoThumb) {
-        pushMedia({
-          type: 'video',
-          src: playerStream ? archiveMediaUrl(playerStream, waybackTimestamp) : null,
-          poster: ogImage ? archiveImageUrl(ogImage, waybackTimestamp) : '',
-          href: archivedPageUrl,
-        });
-      } else if (/pbs\.twimg\.com\/media/.test(ogImage)) {
-        pushMedia({ type: 'photo', src: archiveImageUrl(ogImage, waybackTimestamp) });
-      }
-    }
-
-    // --- external link cards (summary / large-image cards rendered inline) ---
-    const cards = [];
-    scope
-      .find('.card2, .js-macaw-cards-iframe-container, [data-card2-name], [data-card-name]')
-      .each((i, el) => {
-        const $el = $(el);
-        // Polls render via an iframe whose options/results Wayback never
-        // archives, leaving an empty shell — skip them rather than show a blank.
-        const cardName = ($el.attr('data-card2-name') || $el.attr('data-card-name') || '').toLowerCase();
-        if (/poll/.test(cardName)) return;
-        // "card://<id>" is Twitter's internal card scheme, not a real link.
-        let href = $el.attr('data-card-url') || $el.attr('data-card-href') || '';
-        if (/^card:\/\//i.test(href)) href = '';
-        const title = $el.find('.card2-text, .SummaryCard-title, [class*="title"]').first().text().trim();
-        const description = $el.find('.SummaryCard-description, [class*="description"]').first().text().trim();
-        const imgSrc = $el.find('img').first().attr('src')
-          || backgroundImageUrl($el.find('[style*="background-image"]').first().attr('style'));
-        if (!href && !title && !imgSrc) return;
-        cards.push({
-          type: 'card',
-          href,
-          title,
-          description,
-          image: imgSrc && /twimg\.com/.test(imgSrc) ? archiveImageUrl(imgSrc, waybackTimestamp) : imgSrc,
-        });
-      });
-    for (const card of cards) media.push(card);
-
-    // --- quote tweet (classic permalinks embed the quoted tweet inline) ---
-    // Recoverable even when the original is now deleted, since it was a
-    // point-in-time copy captured when the quoting tweet was archived.
-    let quote = null;
-    const qEl = scope.find('.QuoteTweet, .QuoteTweet-innerContainer').first();
-    if (qEl.length) {
-      const href = scope.find('a.QuoteTweet-link').attr('href') || '';
-      const url = href ? `https://twitter.com${href}` : '';
-      const qName = qEl.find('.QuoteTweet-fullname').first().text().trim();
-      const qHandle = qEl.find('.QuoteTweet-screenname, .username').first().text().trim();
-      const qText = decodeEntities(qEl.find('.QuoteTweet-text').first().text().trim())
-        .replace(/\s*(?:https?:\/\/t\.co\/\w+|pic\.twitter\.com\/\w+)\s*$/i, '')
-        .trim();
-      let qImg = '';
-      qEl.find('img').each((i, el) => {
-        const src = $(el).attr('src') || '';
-        if (!qImg && /pbs\.twimg\.com\/media/.test(src)) qImg = src;
-      });
-      if (qName || qText) {
-        quote = {
-          available: true,
-          name: qName,
-          handle: qHandle,
-          text: qText,
-          image: qImg ? archiveImageUrl(qImg, waybackTimestamp) : '',
-          url,
-        };
-      } else {
-        quote = { available: false, url };
-      }
-    }
-
-    // Modern (React/SSR) layout has no .QuoteTweet. There, a quote tweet renders
-    // the quoted tweet NESTED inside the main tweet's <article>, so that article
-    // holds two [data-testid="tweetText"] blocks (main + quoted) plus a link to
-    // the quoted status. Replies (and replies shown below) instead put each tweet
-    // in its own <article> with a single tweetText, so requiring 2+ tweetText in
-    // one article avoids misclassifying them as quotes.
-    if (!quote) {
-      $('article').each((i, art) => {
-        if (quote) return;
-        const $art = $(art);
-        // Only the focused tweet's own article (it uniquely contains a self-link
-        // to the current status id). This prevents a reply to a quote tweet from
-        // inheriting the PARENT article's nested quote.
-        if (currentId && $art.find(`a[href*="/status/${currentId}"]`).length === 0) return;
-        if ($art.find('[data-testid="tweetText"]').length < 2) return;
-        // The nested quoted tweet's status link (a different tweet id).
-        let qHandle = '', qId = '', flEl = null;
-        $art.find('a[href*="/status/"]').each((j, a) => {
-          if (qId) return;
-          const m = ($(a).attr('href') || '').match(/^\/([^/]+)\/status\/(\d+)/);
-          if (m && m[2] !== currentId) { qHandle = m[1]; qId = m[2]; flEl = $(a); }
-        });
-        if (!qId || !flEl) return;
-        // The quote box: nearest ancestor of that link that also holds a
-        // tweetText, so text/name/media are scoped to the quote (not the parent).
-        let box = flEl;
-        for (let k = 0; k < 12; k++) {
-          box = box.parent();
-          if (!box || !box.get(0)) { box = null; break; }
-          if (box.find('[data-testid="tweetText"]').length) break;
-        }
-        if (!box || !box.get(0)) return;
-        const qText = decodeEntities(box.find('[data-testid="tweetText"]').first().text().trim());
-        const qName = box.find(`a[href="/${qHandle}"]`).first().text().trim();
-        let qImg = '';
-        box.find('img').each((j, el) => {
-          const src = $(el).attr('src') || '';
-          if (!qImg && /pbs\.twimg\.com\/media/.test(src)) qImg = src;
-        });
-        if (qText || qName) {
-          quote = {
-            available: true,
-            name: qName,
-            handle: '@' + qHandle,
-            text: qText,
-            image: qImg ? archiveImageUrl(qImg, waybackTimestamp) : '',
-            url: `https://twitter.com/${qHandle}/status/${qId}`,
-          };
-        }
-      });
-    }
+    const { media, quote } = collectRichContent($, scope, waybackTimestamp, archivedPageUrl, currentId, true);
 
     if (text && timestamp) {
       // Classic tweet pages embed the author's ProfileHeaderCard sidebar (bio,
@@ -617,97 +952,48 @@ async function extractTweetFromSnapshot(snapshotUrl, waybackTimestamp) {
       };
     }
   } catch (err) {
-    if (isBlockError(err)) throw err; // surface so the page can bail early
-    // Skip failed requests silently
+    if (isBlockError(err) || isTimeout(err)) throw err;
     console.log(`Failed to fetch ${snapshotUrl}: ${err.message}`);
   }
   return null;
 }
 
-// Cached wrapper around extractTweetFromSnapshot. The first request for a given
-// snapshot hits Wayback; every later request is served from memory. We cache
-// nulls too (briefly via the same TTL) so known-bad snapshots aren't refetched
-// on every page load.
+// Cached wrapper around extractTweetFromSnapshot. Successes stay for the full
+// TTL. A parsed miss is cached briefly so a bad URL isn't fetched on every
+// page. Timeouts are not cached: the next attempt can still succeed.
+const tweetInflight = new Map();
 async function getTweet(snapshotUrl, waybackTimestamp) {
   const cached = tweetCache.get(snapshotUrl);
-  if (cached && cached.expires > Date.now()) {
-    return cached.tweet;
-  }
+  if (cached && cached.expires > Date.now()) return cached.tweet;
+  const inflight = tweetInflight.get(snapshotUrl);
+  if (inflight) return inflight;
 
-  const tweet = await extractTweetFromSnapshot(snapshotUrl, waybackTimestamp);
+  const job = (async () => {
+    const tweet = await extractTweetFromSnapshot(snapshotUrl, waybackTimestamp);
+    if (tweetCache.size >= TWEET_CACHE_MAX) {
+      const oldestKey = tweetCache.keys().next().value;
+      if (oldestKey !== undefined) tweetCache.delete(oldestKey);
+    }
+    const ttl = tweet ? TWEET_CACHE_TTL_MS : 2 * 60 * 1000;
+    tweetCache.set(snapshotUrl, { tweet, expires: Date.now() + ttl });
+    return tweet;
+  })().finally(() => tweetInflight.delete(snapshotUrl));
 
-  // Naive size bound: once full, drop the oldest entry (Map preserves insertion
-  // order) before inserting the new one.
-  if (tweetCache.size >= TWEET_CACHE_MAX) {
-    const oldestKey = tweetCache.keys().next().value;
-    if (oldestKey !== undefined) tweetCache.delete(oldestKey);
-  }
-  tweetCache.set(snapshotUrl, { tweet, expires: Date.now() + TWEET_CACHE_TTL_MS });
-  return tweet;
+  tweetInflight.set(snapshotUrl, job);
+  return job;
 }
 
 // --- archived profile (header) support ---
 // Profile pages have NO og/twitter meta (unlike tweet pages), so everything
 // below is DOM-based against the classic server-rendered `Profile*` markup.
 // Post-~2019 captures are empty React shells; those parse to null and are skipped.
-const PROFILE_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
-const PROFILE_SNAPSHOT_CAP = 8; // bound Wayback requests when filling fields
 const PROFILE_FIELDS = ['displayName', 'avatarUrl', 'bannerUrl', 'bio', 'location', 'joinDate', 'website', 'following', 'followers'];
-const profileCache = new Map(); // username -> { profile: object|null, expires: number }
 
 // The parseable profile markup (ProfileHeaderCard / ProfileNav-stat) only
 // exists on the classic server-rendered era; from ~2020 on, twitter.com is a
 // React app that archives as an empty shell. So for an active account the
 // newest captures are useless and we must reach back to the classic era.
 const PROFILE_CLASSIC_CUTOFF = '20200101000000';
-
-// Run one CDX query and return its captures as {url, timestamp}, dropping
-// non-HTML rows client-side (a `mimetype` filter makes the query time out).
-async function fetchProfileCDX(cdxUrl, retries = 2) {
-  for (let attempt = 0; attempt < retries; attempt++) {
-    try {
-      const { data } = await axios.get(cdxUrl, {
-        timeout: 15000,
-        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; WaybackBot/1.0)' },
-      });
-      if (!Array.isArray(data) || data.length <= 1) return [];
-      const headers = data[0];
-      const urlIdx = headers.indexOf('original');
-      const tsIdx = headers.indexOf('timestamp');
-      const mimeIdx = headers.indexOf('mimetype');
-      return data.slice(1)
-        .filter(r => mimeIdx < 0 || !r[mimeIdx] || /html/.test(r[mimeIdx]))
-        .map(r => ({ url: r[urlIdx], timestamp: r[tsIdx] }))
-        .filter(c => c.url && c.timestamp);
-    } catch (err) {
-      console.log(`Profile CDX attempt ${attempt + 1} failed: ${err.message}`);
-      if (attempt < retries - 1) await new Promise(r => setTimeout(r, 1500));
-    }
-  }
-  return [];
-}
-
-// Pull profile-page captures and order them so the ones likely to actually
-// parse come first: newest classic-era snapshots, then newest modern ones.
-// Two cheap exact-match queries — one for the newest captures overall (covers
-// accounts whose latest snapshot is already classic) and one bounded to the
-// classic era (covers active accounts whose recent snapshots are React shells).
-async function getProfileCaptures(username) {
-  const base = `https://web.archive.org/cdx/search/cdx?url=twitter.com/${username}&matchType=exact&output=json&filter=statuscode:200`;
-  const [newest, classic] = await Promise.all([
-    fetchProfileCDX(`${base}&limit=-25`),
-    fetchProfileCDX(`${base}&to=${PROFILE_CLASSIC_CUTOFF}&limit=-25`),
-  ]);
-
-  const byTs = new Map();
-  for (const c of [...newest, ...classic]) byTs.set(c.timestamp, c);
-  const all = [...byTs.values()];
-
-  const desc = (a, b) => b.timestamp.localeCompare(a.timestamp);
-  const classicFirst = all.filter(c => c.timestamp < PROFILE_CLASSIC_CUTOFF).sort(desc);
-  const modern = all.filter(c => c.timestamp >= PROFILE_CLASSIC_CUTOFF).sort(desc);
-  return [...classicFirst, ...modern];
-}
 
 // Parse the classic ProfileHeaderCard markup into a fields object. Works on a
 // loaded cheerio instance, so it can run against both the profile page AND a
@@ -768,46 +1054,16 @@ function extractProfileFromSnapshot($, waybackTimestamp) {
   return Object.keys(profile).length ? profile : null;
 }
 
-// Build the consolidated profile for a username: walk profile-page snapshots
-// newest-first and merge field-independently (newest non-empty value of each
-// field wins), capping the number of fetches. Cached per username.
+// Profile fields come off the same timeline pages as the tweets, so this does
+// not start a second CDX pair or a second set of snapshot fetches.
 async function getProfile(username) {
-  const cached = profileCache.get(username);
-  if (cached && cached.expires > Date.now()) return cached.profile;
-
-  const captures = await getProfileCaptures(username);
-
-  const merged = {};
-  let fetched = 0;
-  for (const cap of captures) {
-    if (fetched >= PROFILE_SNAPSHOT_CAP) break;
-    if (PROFILE_FIELDS.every(f => merged[f])) break; // all fields filled
-    const snapshotUrl = `https://web.archive.org/web/${cap.timestamp}id_/${cap.url}`;
-    fetched++;
-    let parsed = null;
-    try {
-      parsed = await limit.run(async () => {
-        await new Promise(r => setTimeout(r, 50 + Math.random() * 150));
-        const { data } = await axios.get(snapshotUrl, {
-          headers: { 'User-Agent': 'Mozilla/5.0' },
-          timeout: 7000,
-        });
-        return extractProfileFromSnapshot(cheerio.load(data), cap.timestamp);
-      });
-    } catch (err) {
-      if (isBlockError(err)) break; // stop hammering a throttling wall
-      continue;
-    }
-    if (!parsed) continue;
-    // Newest-first iteration => only fill fields we haven't seen yet.
-    for (const f of PROFILE_FIELDS) {
-      if (!merged[f] && parsed[f]) merged[f] = parsed[f];
-    }
+  const state = await extendTimeline(username, 1);
+  const thin = !state.profile.displayName && !state.profile.bio && !state.profile.avatarUrl;
+  if (thin && state.fetchCount < 3 && !state.exhausted && !state.blocked) {
+    await extendTimeline(username, state.tweets.length + 1);
   }
-
-  const profile = Object.keys(merged).length ? merged : null;
-  console.log(`Profile for @${username}: ${profile ? `recovered [${Object.keys(profile).join(', ')}] from ${fetched} snapshot(s)` : `none (checked ${fetched} snapshot(s))`}`);
-  profileCache.set(username, { profile, expires: Date.now() + PROFILE_CACHE_TTL_MS });
+  const profile = Object.keys(state.profile).length ? state.profile : null;
+  console.log(`Profile for @${username}: ${profile ? `recovered [${Object.keys(profile).join(', ')}]` : 'none'} (html ${state.fetchCount}, cdx ${state.cdxCount})`);
   return profile;
 }
 
@@ -843,12 +1099,6 @@ app.get('/api/tweets/stream/:username', async (req, res) => {
   // the user navigates away), stop processing this page so we don't keep
   // hammering Wayback with fetches whose results nobody will see.
   let aborted = false;
-  // Circuit breaker: once Wayback starts refusing connections, stop firing the
-  // rest of this page's fetches (hammering a wall only prolongs the block).
-  // Per-request scope means it resets on the next page — no sticky global block.
-  let circuitOpen = false;
-  let connectionFailures = 0;
-  const BLOCK_THRESHOLD = 3;
   req.on('close', () => { aborted = true; });
 
   const sendEvent = (type, data) => {
@@ -857,108 +1107,57 @@ app.get('/api/tweets/stream/:username', async (req, res) => {
   };
 
   try {
-    // Full newest-first tweet list (cached); page N is a slice of it.
-    const ordered = await getOrderedCaptures(username);
-    const total = ordered.length;
     const { start, end } = pageRange(page);
-    const pageCaptures = ordered.slice(start, end);
-    const hasMore = end < total;
+    const emitted = new Set();
+    let profileSent = false;
+    let metaSent = false;
 
-    // Tell the client up front how big this page is and whether more exist.
-    sendEvent('meta', { total, page, hasMore, count: pageCaptures.length });
-    sendEvent('progress', { total: pageCaptures.length, loaded: 0 });
+    const emitAvailable = (state) => {
+      if (aborted) return;
+      const pageTweets = state.tweets.slice(start, end);
+      if (!metaSent && pageTweets.length) {
+        metaSent = true;
+        sendEvent('meta', {
+          total: state.tweets.length,
+          page,
+          hasMore: true,
+          count: pageTweets.length,
+        });
+        sendEvent('progress', { total: pageTweets.length, loaded: 0 });
+      }
+      if (!profileSent && state.profile && Object.keys(state.profile).length) {
+        profileSent = true;
+        sendEvent('profile', { handle: username, ...state.profile });
+      }
+      for (const tweet of pageTweets) {
+        if (emitted.has(tweet.id)) continue;
+        emitted.add(tweet.id);
+        sendEvent('tweet', {
+          text: tweet.text,
+          timestamp: tweet.timestamp,
+          isReply: !!tweet.isReply,
+          replyingTo: tweet.replyingTo || '',
+          media: tweet.media || [],
+          quote: tweet.quote || null,
+          archiveUrl: tweet.archiveUrl,
+        });
+        sendEvent('progress', { total: pageTweets.length, loaded: emitted.size });
+      }
+    };
 
-    // Tweet-derived profile fallback, sent per-field as soon as the first tweet
-    // carrying each field arrives. Classic tweet permalinks embed the author's
-    // ProfileHeaderCard (bio, location, website, join date, stats, banner), so
-    // accounts whose profile page was never archived still get a full header.
-    // The full archived profile is also fetched separately via GET /api/profile
-    // so it never gates this stream; the client merges the two and lets the
-    // archived data win.
-    const sentFields = new Set();
-    const FALLBACK_FIELDS = ['displayName', 'avatarUrl', 'bannerUrl', 'bio', 'location', 'joinDate', 'website', 'following', 'followers'];
-
-    // Process this page's captures with concurrency control and streaming
-    const tweetPromises = pageCaptures.map((cap, index) => {
-      const snapshotUrl = `https://web.archive.org/web/${cap.timestamp}id_/${cap.url}`;
-      return limit.run(async () => {
-        // Bail before doing any network work if the client is gone or the
-        // breaker already tripped (Wayback is refusing us).
-        if (aborted || circuitOpen) return null;
-        try {
-          const tweet = await getTweet(snapshotUrl, cap.timestamp);
-          if (aborted) return null;
-          // A fetch that returned (even an empty parse) proves the connection is
-          // alive, so the breaker counts only *consecutive* failures, not stray
-          // resets scattered across an otherwise-healthy page.
-          connectionFailures = 0;
-          if (tweet && tweet.text && tweet.timestamp) {
-            // Emit profile fields from the first tweet that carries each, per-
-            // field. The client treats this as a fill-only fallback, so the
-            // richer /api/profile data takes precedence when it arrives. The
-            // embedded ProfileHeaderCard (tweet.profile) belongs to the permalink
-            // author, so its name/avatar/bio/etc. are reliable even on replies.
-            const card = tweet.profile || {};
-            const patch = {};
-            for (const f of FALLBACK_FIELDS) {
-              if (!sentFields.has(f) && card[f]) {
-                patch[f] = card[f];
-                sentFields.add(f);
-              }
-            }
-            // If the classic card didn't supply name/avatar, fall back to the
-            // tweet header. The avatar is only adopted from a NON-reply tweet: on
-            // a reply permalink the first profile image can be the replied-to
-            // user's, not the account's.
-            if (!sentFields.has('displayName') && tweet.displayName) {
-              patch.displayName = tweet.displayName;
-              sentFields.add('displayName');
-            }
-            if (!sentFields.has('avatarUrl') && tweet.avatarUrl && !tweet.isReply) {
-              patch.avatarUrl = tweet.avatarUrl;
-              sentFields.add('avatarUrl');
-            }
-            if (Object.keys(patch).length > 0) {
-              sendEvent('profile', { handle: username, ...patch });
-            }
-            // Send tweet as it's processed. The avatar is intentionally omitted:
-            // rows render the one canonical account avatar from the profile event.
-            sendEvent('tweet', {
-              text: tweet.text,
-              timestamp: tweet.timestamp,
-              isReply: tweet.isReply,
-              replyingTo: tweet.replyingTo,
-              media: tweet.media,
-              quote: tweet.quote,
-              // Viewable (non-id_) Wayback page, for click-through/debugging.
-              archiveUrl: `https://web.archive.org/web/${cap.timestamp}/${cap.url}`,
-            });
-          }
-          // Send progress update
-          sendEvent('progress', { total: pageCaptures.length, loaded: index + 1 });
-          return tweet;
-        } catch (err) {
-          if (isBlockError(err)) {
-            connectionFailures++;
-            if (!circuitOpen && connectionFailures >= BLOCK_THRESHOLD) {
-              circuitOpen = true;
-              console.warn(`Circuit opened for @${username}: Wayback refusing connections`);
-              sendEvent('error', { message: 'The archive is rate-limiting requests right now. Wait a moment and try again.' });
-            }
-          }
-          return null; // resolve so Promise.all settles; queued tasks see circuitOpen
-        }
-      });
-    });
-    
-    console.log(`Processing page ${page} (${pageCaptures.length} snapshots) for @${username}...`);
-    await Promise.all(tweetPromises);
-    
-    // Skip completion if the client left or the breaker tripped (error already sent).
-    if (aborted || circuitOpen) return;
-    // Send completion signal (with paging info so the client knows to keep going)
+    const state = await extendTimeline(username, end, () => aborted, emitAvailable);
+    if (aborted) return;
+    if (state.blocked && emitted.size === 0 && state.tweets.length === 0) {
+      sendEvent('error', { message: 'The archive is rate-limiting requests right now. Wait a moment and try again.' });
+      return;
+    }
+    const pageTweets = state.tweets.slice(start, end);
+    const hasMore = timelineHasMore(state, end);
+    sendEvent('meta', { total: state.tweets.length, page, hasMore, count: pageTweets.length });
+    emitAvailable(state);
+    if (aborted) return;
+    console.log(`Page ${page} for @${username}: sent ${pageTweets.length}, html ${state.fetchCount}, cdx ${state.cdxCount}, hasMore ${hasMore}`);
     sendEvent('complete', { page, hasMore });
-    
   } catch (err) {
     console.error(`Error fetching tweets for @${username}:`, err.message);
     sendEvent('error', { message: err.message });
@@ -986,51 +1185,13 @@ app.get('/api/tweets/:username', async (req, res) => {
   // Create a promise for this request
   const requestPromise = (async () => {
     try {
-      const data = await fetchCDXData(username);
-      
-      const headers = data[0];
-      const urlIdx = headers.indexOf('original');
-      const tsIdx = headers.indexOf('timestamp');
-      
-      const captures = data.slice(1)
-        .filter(row => row[urlIdx] && row[urlIdx].includes('/status/'))
-        .map(row => ({
-          url: row[urlIdx],
-          timestamp: row[tsIdx],
-        }));
-      
-      console.log(`Found ${captures.length} captures for @${username}`);
-
-      // Collapse duplicate captures of the same tweet so we fetch each tweet once.
-      const uniqueCaptures = dedupeCaptures(captures);
-      console.log(`Deduped to ${uniqueCaptures.length} unique tweets for @${username}`);
-
-      // Limit to most recent 100 unique tweets for performance
-      const recentCaptures = uniqueCaptures.slice(-100);
-      
-      // Process captures with concurrency control
-      const tweetPromises = recentCaptures.map(cap => {
-        const snapshotUrl = `https://web.archive.org/web/${cap.timestamp}id_/${cap.url}`;
-        return limit.run(() => getTweet(snapshotUrl, cap.timestamp));
-      });
-      
-      console.log(`Processing ${recentCaptures.length} snapshots with concurrency control...`);
-      const results = await Promise.all(tweetPromises);
-      
-      // Filter out null results and tweets without text
-      const tweets = results
-        .filter(tweet => tweet && tweet.text && tweet.timestamp)
-        .map(tweet => ({
-          text: tweet.text,
-          timestamp: tweet.timestamp,
-        }));
-      
-      // Sort newest to oldest
-      tweets.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
-      
-      console.log(`Successfully extracted ${tweets.length} tweets for @${username}`);
+      const state = await extendTimeline(username, 40);
+      const tweets = state.tweets.slice(0, 100).map(tweet => ({
+        text: tweet.text,
+        timestamp: tweet.timestamp,
+      }));
+      console.log(`Successfully extracted ${tweets.length} tweets for @${username} (html ${state.fetchCount}, cdx ${state.cdxCount})`);
       return tweets;
-      
     } catch (err) {
       console.error(`Error fetching tweets for @${username}:`, err.message);
       
