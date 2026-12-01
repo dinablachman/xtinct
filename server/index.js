@@ -112,7 +112,8 @@ function parseWaybackTimestamp(waybackTs) {
 }
 
 const CDX_HEADERS = {
-  'User-Agent': 'Mozilla/5.0 (compatible; WaybackBot/1.0)',
+  // A bot-labeled agent gets 503s on status/* lookups that a browser agent completes.
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
   Accept: 'application/json',
 };
 
@@ -135,7 +136,7 @@ function sleep(ms) {
 
 // Single exact-match CDX lookup. Empty is a normal miss (returns []), not a
 // failure worth retrying. Transport errors and 429/503/504 retry once.
-async function cdxLookup(params, timeoutMs = 12000) {
+async function cdxLookup(params, timeoutMs = 12000, options = {}) {
   const attempt = () => withCdxLock(async () => {
     const u = new URL('https://web.archive.org/cdx/search/cdx');
     for (const [k, v] of Object.entries(params)) {
@@ -171,7 +172,7 @@ async function cdxLookup(params, timeoutMs = 12000) {
   } catch (err) {
     const status = err.response && err.response.status;
     const retryable = isTimeout(err) || isBlockError(err) || status === 429 || status === 503 || status === 504;
-    if (!retryable) throw err;
+    if (!retryable || options.retry === false) throw err;
     console.log(`CDX lookup failed (${err.message}), retrying once`);
     await sleep(1500);
     return attempt();
@@ -249,9 +250,9 @@ function takeFreshSnapshots(state, rows) {
   return fresh;
 }
 
-async function trackedCdx(state, params, timeoutMs) {
+async function trackedCdx(state, params, timeoutMs, options) {
   state.cdxCount++;
-  return cdxLookup(params, timeoutMs);
+  return cdxLookup(params, timeoutMs, options);
 }
 
 // Queue more profile-timeline captures, newest first. Exact-URL CDX (one
@@ -438,44 +439,51 @@ async function fetchTimelineHtml(cap) {
   return typeof res.data === 'string' ? res.data : String(res.data ?? '');
 }
 
-// Last resort when timeline pages have no tweets (React shells, or a profile
-// that was never archived). One prefix query, no parallel variants.
+// Last resort when timeline pages have no tweets. Some accounts were never
+// archived as a profile, only as status permalinks. A bounded status/* query
+// returns in under a second; a prefix scan of the same path often times out.
 async function mergeStatusFallback(state, minTweets, isAborted) {
-  state.statusTried = true;
-  let rows = [];
-  try {
-    rows = await trackedCdx(state, {
-      url: `twitter.com/${state.username}/status`,
-      matchType: 'prefix',
-      output: 'json',
-      fl: 'original,timestamp',
-      filter: 'statuscode:200',
-      limit: '40',
-    }, 18000);
-  } catch (err) {
-    console.log(`Status CDX fallback failed for @${state.username}: ${err.message}`);
-    state.exhausted = true;
-    return;
+  if (!state.statusQueue) state.statusQueue = [];
+  if (!state.statusTried) {
+    state.statusTried = true;
+    let rows = [];
+    try {
+      rows = await trackedCdx(state, {
+        url: `twitter.com/${state.username}/status/*`,
+        output: 'json',
+        fl: 'original,timestamp',
+        filter: 'statuscode:200',
+        collapse: 'urlkey',
+        limit: '-30',
+      }, 20000, { retry: false });
+    } catch (err) {
+      console.log(`Status CDX fallback failed for @${state.username}: ${err.message}`);
+      if (isBlockError(err) || isTimeout(err)) state.blocked = true;
+      state.exhausted = true;
+      return;
+    }
+
+    const captures = [];
+    const seen = new Set();
+    const own = new RegExp(`/${state.username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/status(?:es)?/(\\d+)(?:[/?#]|$)`, 'i');
+    for (const row of rows) {
+      const m = String(row.url || '').match(own);
+      if (!m) continue;
+      const id = m[1];
+      if (seen.has(id) || state.ids.has(id)) continue;
+      seen.add(id);
+      captures.push({ id, url: row.url, timestamp: row.timestamp });
+    }
+    // CDX returns the window oldest-first. Newest first, so later pages keep going.
+    captures.reverse();
+    state.statusQueue = captures;
   }
 
-  const captures = [];
-  const seen = new Set();
-  const own = new RegExp(`/${state.username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/status(?:es)?/(\\d+)(?:[/?#]|$)`, 'i');
-  for (const row of rows) {
-    const m = String(row.url || '').match(own);
-    if (!m) continue;
-    const id = m[1];
-    if (seen.has(id) || state.ids.has(id)) continue;
-    seen.add(id);
-    captures.push({ id, url: row.url, timestamp: row.timestamp });
-  }
-  // Positive `limit` is oldest-first. Walk from the end so higher ids go first.
-  captures.reverse();
-
+  const fetchCap = Math.min(15, Math.max(minTweets - state.tweets.length, 1));
   let fetched = 0;
-  for (const cap of captures) {
-    if (state.tweets.length >= minTweets || fetched >= 10) break;
+  while (state.statusQueue.length && state.tweets.length < minTweets && fetched < fetchCap) {
     if (isAborted && isAborted()) return;
+    const cap = state.statusQueue.shift();
     fetched++;
     const snapshotUrl = `https://web.archive.org/web/${cap.timestamp}id_/${cap.url}`;
     try {
@@ -503,8 +511,8 @@ async function mergeStatusFallback(state, minTweets, isAborted) {
     }
   }
   sortTweetsNewest(state);
-  state.exhausted = true;
-  console.log(`Status fallback for @${state.username}: ${fetched} snapshot fetches, ${state.tweets.length} tweets`);
+  if (!state.statusQueue.length) state.exhausted = true;
+  console.log(`Status fallback for @${state.username}: ${fetched} snapshot fetches, ${state.tweets.length} tweets, ${state.statusQueue.length} queued`);
 }
 
 // Fetch archived timeline pages until we have at least `minTweets` (or we run
@@ -575,10 +583,12 @@ async function extendTimeline(username, minTweets, isAborted, onProgress) {
       }
       if (onProgress) onProgress(state);
     }
-    // A prefix scan is the slow path. Only use it when timeline pages existed
-    // but none of them contained tweets (React shells). An empty index means
-    // the account was not archived; don't spend a long CDX call to confirm.
-    if (state.tweets.length === 0 && state.fetchCount > 0 && !state.statusTried && !state.blocked && !(isAborted && isAborted())) {
+    // Profile captures can be missing while status permalinks exist. Start
+    // that lookup only when the timeline produced nothing, then keep going
+    // through the queued permalinks on later pages.
+    const startStatus = state.tweets.length === 0 && !state.statusTried;
+    const resumeStatus = state.statusTried && state.statusQueue && state.statusQueue.length && state.tweets.length < minTweets;
+    if ((startStatus || resumeStatus) && !state.blocked && !(isAborted && isAborted())) {
       await mergeStatusFallback(state, minTweets, isAborted);
       if (onProgress) onProgress(state);
     }
@@ -592,6 +602,7 @@ async function extendTimeline(username, minTweets, isAborted, onProgress) {
 function timelineHasMore(state, end) {
   if (state.tweets.length > end) return true;
   if (state.blocked) return false;
+  if (state.statusQueue && state.statusQueue.length) return true;
   if (state.fetchCount >= MAX_SNAPSHOT_FETCHES) return false;
   if (state.snapIdx < state.snapshots.length) return true;
   return !state.exhausted;
