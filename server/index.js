@@ -439,10 +439,102 @@ async function fetchTimelineHtml(cap) {
   return typeof res.data === 'string' ? res.data : String(res.data ?? '');
 }
 
+function snowflakeToIso(id) {
+  try {
+    const ms = Number((BigInt(id) >> 22n) + 1288834974657n);
+    if (!Number.isFinite(ms) || ms < 1000000000000) return '';
+    return new Date(ms).toISOString();
+  } catch (err) {
+    return '';
+  }
+}
+
+// A permalink snapshot is a thread, not one tweet. Pull every post by this
+// account out of that one download so we don't fetch a page per tweet.
+function tweetsFromStatusHtml(html, username, waybackTimestamp, focusedId) {
+  const $ = cheerio.load(html);
+  const handle = String(username || '').toLowerCase();
+  const classic = extractTweetsFromProfileHtml(html, username, waybackTimestamp);
+  const tweets = classic.tweets.slice();
+  const seen = new Set(tweets.map(t => t.id));
+  const archiveFor = (id) => `https://web.archive.org/web/${waybackTimestamp}/https://twitter.com/${handle}/status/${id}`;
+
+  const push = (id, text, timestamp, extra) => {
+    text = stripSurroundingQuotes(decodeEntities(String(text || '').replace(/\s+/g, ' ').trim()));
+    if (!id || seen.has(id) || !text) return;
+    if (!timestamp) timestamp = snowflakeToIso(id) || parseWaybackTimestamp(waybackTimestamp) || '';
+    if (!timestamp || Number.isNaN(new Date(timestamp).getTime())) return;
+    seen.add(id);
+    tweets.push({
+      id,
+      text,
+      timestamp,
+      isReply: !!(extra && extra.isReply),
+      replyingTo: (extra && extra.replyingTo) || '',
+      media: (extra && extra.media) || [],
+      quote: (extra && extra.quote) || null,
+      archiveUrl: archiveFor(id),
+      displayName: (extra && extra.displayName) || '',
+    });
+  };
+
+  const ogTitle = $('meta[property="og:title"]').attr('content') || '';
+  const titleName = (ogTitle.match(/^(.*?)\s+on (?:Twitter|X)\b/i) || [])[1] || '';
+  const displayName = titleName.trim();
+
+  $('article').each((_, el) => {
+    const $el = $(el);
+    let id = '';
+    let author = '';
+    $el.find('a[href*="/status/"]').each((__, a) => {
+      if (id) return;
+      const href = $(a).attr('href') || '';
+      const m = href.match(/^\/([^/]+)\/status\/(\d+)/i);
+      if (!m) return;
+      author = m[1];
+      id = m[2];
+    });
+    if (!id || author.toLowerCase() !== handle) return;
+    let text = $el.find('[data-testid="tweetText"]').first().text();
+    if (!text) text = $el.find('.tweet-text, .js-tweet-text').first().text();
+    const time = $el.find('time').first().attr('datetime') || '';
+    const media = [];
+    $el.find('img').each((__, img) => {
+      const src = $(img).attr('src') || '';
+      if (/pbs\.twimg\.com\/media\//.test(src)) {
+        media.push({ type: 'photo', src: archiveImageUrl(src, waybackTimestamp) });
+      }
+    });
+    const leading = (String(text || '').match(/^(?:@\w{1,15}\s+)+/) || [''])[0].trim();
+    push(id, text, time, { isReply: !!leading, replyingTo: leading, media, displayName });
+  });
+
+  if (focusedId && !seen.has(focusedId)) {
+    const og = $('meta[property="og:description"]').attr('content') || '';
+    const published = $('meta[property="article:published_time"]').attr('content')
+      || $('time').first().attr('datetime')
+      || '';
+    const ogImage = $('meta[property="og:image"]').attr('content') || '';
+    const media = /pbs\.twimg\.com\/media\//.test(ogImage)
+      ? [{ type: 'photo', src: archiveImageUrl(ogImage, waybackTimestamp) }]
+      : [];
+    const leading = (og.match(/^(?:@\w{1,15}\s+)+/) || [''])[0].trim();
+    push(focusedId, og, published, {
+      isReply: !!leading,
+      replyingTo: leading,
+      media,
+      displayName,
+    });
+  }
+
+  return { profile: classic.profile, tweets };
+}
+
 // Last resort when timeline pages have no tweets. Some accounts were never
-// archived as a profile, only as status permalinks. A bounded status/* query
-// returns in under a second; a prefix scan of the same path often times out.
-async function mergeStatusFallback(state, minTweets, isAborted) {
+// archived as a profile, only as status permalinks. One bounded status/* query,
+// then a few sequential page downloads. A burst of one-request-per-tweet is
+// what gets the archive to refuse the rest.
+async function mergeStatusFallback(state, minTweets, isAborted, onProgress) {
   if (!state.statusQueue) state.statusQueue = [];
   if (!state.statusTried) {
     state.statusTried = true;
@@ -454,8 +546,8 @@ async function mergeStatusFallback(state, minTweets, isAborted) {
         fl: 'original,timestamp',
         filter: 'statuscode:200',
         collapse: 'urlkey',
-        limit: '-30',
-      }, 20000, { retry: false });
+        limit: '-12',
+      }, 12000, { retry: false });
     } catch (err) {
       console.log(`Status CDX fallback failed for @${state.username}: ${err.message}`);
       if (isBlockError(err) || isTimeout(err)) state.blocked = true;
@@ -479,39 +571,46 @@ async function mergeStatusFallback(state, minTweets, isAborted) {
     state.statusQueue = captures;
   }
 
-  const fetchCap = Math.min(15, Math.max(minTweets - state.tweets.length, 1));
+  // Four page downloads, one at a time. Each page is a thread, so this is
+  // several tweets per request. More than that in one search is what trips
+  // the archive, and the client would immediately ask for the next page.
+  const fetchCap = 4;
   let fetched = 0;
   while (state.statusQueue.length && state.tweets.length < minTweets && fetched < fetchCap) {
     if (isAborted && isAborted()) return;
     const cap = state.statusQueue.shift();
+    if (state.ids.has(cap.id)) continue;
     fetched++;
-    const snapshotUrl = `https://web.archive.org/web/${cap.timestamp}id_/${cap.url}`;
+    let html = '';
     try {
-      const tweet = await limit.run(() => getTweet(snapshotUrl, cap.timestamp));
-      if (!tweet || !tweet.text || !tweet.timestamp) continue;
-      rememberTweet(state, {
-        id: cap.id,
-        text: tweet.text,
-        timestamp: tweet.timestamp,
-        isReply: !!tweet.isReply,
-        replyingTo: tweet.replyingTo || '',
-        media: tweet.media || [],
-        quote: tweet.quote || null,
-        archiveUrl: `https://web.archive.org/web/${cap.timestamp}/${cap.url}`,
-        displayName: tweet.displayName || '',
-      });
-      if (tweet.profile) mergeProfile(state, tweet.profile);
-      if (!state.profile.displayName && tweet.displayName) state.profile.displayName = tweet.displayName;
-      if (!state.profile.avatarUrl && tweet.avatarUrl && !tweet.isReply) state.profile.avatarUrl = tweet.avatarUrl;
+      html = await fetchTimelineHtml(cap);
     } catch (err) {
-      if (isBlockError(err)) {
-        state.blocked = true;
-        break;
-      }
+      console.log(`Status snapshot ${cap.timestamp} failed: ${err.message}`);
+      if (isBlockError(err) || isTimeout(err)) state.blocked = true;
+      break;
+    }
+    const focusedId = statusIdFromUrl(cap.url);
+    const parsed = tweetsFromStatusHtml(html, state.username, cap.timestamp, focusedId);
+    mergeProfile(state, parsed.profile);
+    let added = 0;
+    for (const tweet of parsed.tweets) {
+      if (rememberTweet(state, tweet)) added++;
+    }
+    if (!state.profile.displayName) {
+      const named = parsed.tweets.find(t => t.displayName);
+      if (named) state.profile.displayName = named.displayName;
+    }
+    state.statusQueue = state.statusQueue.filter(item => !state.ids.has(item.id));
+    sortTweetsNewest(state);
+    console.log(`@${state.username} status ${cap.timestamp}: +${added} (total ${state.tweets.length})`);
+    if (onProgress && added) onProgress(state);
+    if (fetched < fetchCap && state.statusQueue.length && state.tweets.length < minTweets) {
+      await sleep(200);
     }
   }
   sortTweetsNewest(state);
   if (!state.statusQueue.length) state.exhausted = true;
+  else state.statusHeld = true;
   console.log(`Status fallback for @${state.username}: ${fetched} snapshot fetches, ${state.tweets.length} tweets, ${state.statusQueue.length} queued`);
 }
 
@@ -587,9 +686,9 @@ async function extendTimeline(username, minTweets, isAborted, onProgress) {
     // that lookup only when the timeline produced nothing, then keep going
     // through the queued permalinks on later pages.
     const startStatus = state.tweets.length === 0 && !state.statusTried;
-    const resumeStatus = state.statusTried && state.statusQueue && state.statusQueue.length && state.tweets.length < minTweets;
+    const resumeStatus = !state.statusHeld && state.statusTried && state.statusQueue && state.statusQueue.length && state.tweets.length < minTweets;
     if ((startStatus || resumeStatus) && !state.blocked && !(isAborted && isAborted())) {
-      await mergeStatusFallback(state, minTweets, isAborted);
+      await mergeStatusFallback(state, minTweets, isAborted, onProgress);
       if (onProgress) onProgress(state);
     }
     if (state.fetchCount >= MAX_SNAPSHOT_FETCHES && state.snapIdx >= state.snapshots.length && state.classicExhausted && state.repliesTried && state.modernTried) {
@@ -602,6 +701,9 @@ async function extendTimeline(username, minTweets, isAborted, onProgress) {
 function timelineHasMore(state, end) {
   if (state.tweets.length > end) return true;
   if (state.blocked) return false;
+  // Leftover status URLs would be another burst of snapshot downloads. The
+  // client loads the next page on its own as soon as the list is short.
+  if (state.statusHeld && state.statusQueue && state.statusQueue.length) return false;
   if (state.statusQueue && state.statusQueue.length) return true;
   if (state.fetchCount >= MAX_SNAPSHOT_FETCHES) return false;
   if (state.snapIdx < state.snapshots.length) return true;
