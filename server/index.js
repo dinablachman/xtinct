@@ -9,6 +9,12 @@ const PORT = process.env.PORT || 5174;
 
 app.use(cors());
 
+// Render's deploy probe must get a fast 2xx. Archive routes can take longer
+// than the 5s health-check limit, so this stays ahead of them.
+app.get('/healthz', (req, res) => {
+  res.status(200).type('text/plain').send('ok');
+});
+
 // Track ongoing requests to prevent duplicates
 const ongoingRequests = new Map();
 
@@ -1239,12 +1245,15 @@ if (fs.existsSync(path.join(distDir, 'index.html'))) {
   });
 }
 
-app.listen(PORT, (err) => {
+// Bind every interface. `listen(port)` alone can open IPv6 only, and Render's
+// health check connects over IPv4, so the deploy sits until it times out.
+const HOST = '0.0.0.0';
+app.listen(PORT, HOST, (err) => {
   // Express 5 calls this callback on listen errors (e.g. EADDRINUSE).
   // Ignoring `err` logs "running" and then the process exits cleanly.
   if (err) {
-    console.error(`Failed to start server on port ${PORT}: ${err.message}`);
+    console.error(`Failed to start server on ${HOST}:${PORT}: ${err.message}`);
     process.exit(1);
   }
-  console.log(`Server running on port ${PORT}`);
+  console.log(`Server running on ${HOST}:${PORT}`);
 });
