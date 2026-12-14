@@ -88,6 +88,11 @@ async function main() {
 
   let done = 0;
   let skipped = 0;
+  // Every refusal slows the whole run down for good (up to 8s between
+  // downloads), so after a pause it doesn't go straight back to the pace
+  // that got it refused.
+  let gap = gapMs;
+  const MAX_GAP_MS = 8000;
   let backoff = Number(process.env.PRELOAD_BACKOFF_MS) || 60000;
   for (const cap of queue) {
     if (ids.has(cap.id)) continue;
@@ -100,7 +105,8 @@ async function main() {
         const status = err.response && err.response.status;
         if (isBlockError(err) || status === 429) {
           save(false);
-          console.log(`  archive is refusing requests (${err.message}); waiting ${backoff / 1000}s...`);
+          gap = Math.min(MAX_GAP_MS, Math.max(gap * 2, 1000));
+          console.log(`  archive is refusing requests (${err.message}); waiting ${backoff / 1000}s, then 1 download every ${(gap / 1000).toFixed(1)}s (${done}/${queue.length} done so far)`);
           await sleep(backoff);
           backoff = Math.min(backoff * 2, 10 * 60000);
           continue;
@@ -127,11 +133,11 @@ async function main() {
       }
     }
     done++;
-    if (done % 25 === 0) {
+    if (done % 10 === 0) {
       save(false);
       console.log(`  ${done}/${queue.length} downloaded, ${data.tweets.length} tweets saved, ${skipped} unavailable`);
     }
-    await sleep(gapMs);
+    await sleep(gap);
   }
 
   save(true);
