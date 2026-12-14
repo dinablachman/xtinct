@@ -445,6 +445,10 @@ function App() {
         // Only surface a connection error on the initial load; a dropped
         // "load more" shouldn't blow away an already-populated timeline.
         if (!append) setError('Connection lost. Please try again.')
+        // Stop infinite scroll: `page` didn't advance, so leaving hasMore set
+        // would make the load effect immediately re-request the same page in a
+        // tight loop (re-hammering Wayback). Searching again resets it.
+        setHasMore(false)
         finish()
       }
 

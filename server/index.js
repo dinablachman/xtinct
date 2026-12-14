@@ -339,7 +339,8 @@ function mergeProfile(state, profile) {
 
 function rememberTweet(state, tweet) {
   if (!tweet || !tweet.id || state.ids.has(tweet.id)) return false;
-  if (!tweet.text || !tweet.timestamp) return false;
+  const hasMedia = Array.isArray(tweet.media) && tweet.media.length > 0;
+  if ((!tweet.text && !hasMedia) || !tweet.timestamp) return false;
   state.ids.add(tweet.id);
   state.tweets.push(tweet);
   return true;
@@ -530,10 +531,112 @@ function tweetsFromStatusHtml(html, username, waybackTimestamp, focusedId) {
   return { profile: classic.profile, tweets };
 }
 
+// Many 2024+ status captures are X API v2 JSON ({ data, includes: { users,
+// media, tweets } }) rather than HTML. Returns null when the body isn't that,
+// so the caller falls back to HTML parsing.
+function tweetsFromApiJson(body, username, waybackTimestamp) {
+  const raw = String(body || '').trimStart();
+  if (!raw.startsWith('{')) return null;
+  let json;
+  try { json = JSON.parse(raw); } catch (err) { return null; }
+  const t = json && json.data;
+  if (!t || !t.id || !t.created_at) return null;
+
+  const inc = json.includes || {};
+  const users = inc.users || [];
+  const author = users.find(u => u.id === t.author_id) || {};
+  const handle = String(author.username || username || '').toLowerCase();
+  if (author.username && handle !== String(username || '').toLowerCase()) return { profile: null, tweets: [] };
+  const mediaByKey = new Map((inc.media || []).map(m => [m.media_key, m]));
+  const tweetsById = new Map((inc.tweets || []).map(x => [x.id, x]));
+
+  // Expand t.co links; drop the ones that only point at attached media.
+  let text = (t.note_tweet && t.note_tweet.text) || t.text || '';
+  for (const u of ((t.entities && t.entities.urls) || [])) {
+    if (!u.url) continue;
+    const isMedia = u.media_key || /\/(photo|video)\/\d+$/.test(u.expanded_url || '');
+    text = text.split(u.url).join(isMedia ? '' : (u.display_url || u.expanded_url || u.url));
+  }
+  text = decodeEntities(text).replace(/\s+/g, ' ').trim();
+
+  const media = [];
+  for (const key of ((t.attachments && t.attachments.media_keys) || [])) {
+    const m = mediaByKey.get(key);
+    if (!m) continue;
+    if (m.type === 'photo' && m.url) {
+      media.push({ type: 'photo', src: archiveImageUrl(m.url, waybackTimestamp) });
+    } else if (m.type === 'video' || m.type === 'animated_gif') {
+      const variant = (m.variants || []).filter(v => /mp4/.test(v.content_type || ''))
+        .sort((a, b) => (b.bit_rate || 0) - (a.bit_rate || 0))[0];
+      media.push({
+        type: m.type === 'animated_gif' ? 'gif' : 'video',
+        src: variant ? archiveMediaUrl(variant.url, waybackTimestamp) : null,
+        poster: m.preview_image_url ? archiveImageUrl(m.preview_image_url, waybackTimestamp) : '',
+      });
+    }
+  }
+
+  const refs = t.referenced_tweets || [];
+  const replyRef = refs.find(r => r.type === 'replied_to');
+  const isReply = Boolean(replyRef || t.in_reply_to_user_id);
+  let replyingTo = '';
+  if (isReply) {
+    const parent = replyRef && tweetsById.get(replyRef.id);
+    const parentUser = users.find(u => u.id === (t.in_reply_to_user_id || (parent && parent.author_id)));
+    if (parentUser) replyingTo = `@${parentUser.username}`;
+  }
+
+  let quote = null;
+  const quoteRef = refs.find(r => r.type === 'quoted');
+  if (quoteRef) {
+    const q = tweetsById.get(quoteRef.id);
+    const qUser = q && users.find(u => u.id === q.author_id);
+    const url = qUser ? `https://twitter.com/${qUser.username}/status/${quoteRef.id}` : '';
+    quote = q
+      ? { available: true, name: (qUser && qUser.name) || '', handle: (qUser && qUser.username) || '', text: decodeEntities(q.text || ''), image: '', url }
+      : { available: false, url };
+  }
+
+  const profile = {};
+  const metrics = author.public_metrics || {};
+  const count = (n) => (typeof n === 'number' ? n.toLocaleString('en-US') : '');
+  if (author.name) profile.displayName = author.name;
+  if (author.profile_image_url) profile.avatarUrl = archiveImageUrl(upgradeAvatarSize(author.profile_image_url), waybackTimestamp);
+  if (author.description) profile.bio = decodeEntities(author.description);
+  if (author.location) profile.location = author.location;
+  if (author.created_at) {
+    const d = new Date(author.created_at);
+    if (!Number.isNaN(d.getTime())) profile.joinDate = d.toLocaleString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+  }
+  if (author.url) profile.website = author.url;
+  if (metrics.following_count != null) profile.following = count(metrics.following_count);
+  if (metrics.followers_count != null) profile.followers = count(metrics.followers_count);
+
+  return {
+    profile: Object.keys(profile).length ? profile : null,
+    tweets: [{
+      id: t.id,
+      text,
+      timestamp: t.created_at,
+      isReply,
+      replyingTo,
+      media,
+      quote,
+      archiveUrl: `https://web.archive.org/web/${waybackTimestamp}/https://twitter.com/${handle}/status/${t.id}`,
+      displayName: author.name || '',
+    }],
+  };
+}
+
 // Last resort when timeline pages have no tweets. Some accounts were never
 // archived as a profile, only as status permalinks. One bounded status/* query,
 // then a few sequential page downloads. A burst of one-request-per-tweet is
 // what gets the archive to refuse the rest.
+// The status/* prefix scan is slow server-side (30-60s observed for an account
+// with ~1,800 captures), so it gets its own, longer timeout.
+const STATUS_CDX_TIMEOUT_MS = Number(process.env.WAYBACK_STATUS_CDX_TIMEOUT_MS) || 90000;
+const STATUS_QUEUE_MAX = 100;
+
 async function mergeStatusFallback(state, minTweets, isAborted, onProgress) {
   if (!state.statusQueue) state.statusQueue = [];
   if (!state.statusTried) {
@@ -544,10 +647,12 @@ async function mergeStatusFallback(state, minTweets, isAborted, onProgress) {
         url: `twitter.com/${state.username}/status/*`,
         output: 'json',
         fl: 'original,timestamp',
-        filter: 'statuscode:200',
+        // Not statuscode:200: 2024+ captures are X API JSON records that the
+        // index lists with statuscode "-". Drop only redirects and errors.
+        filter: '!statuscode:[345]..',
         collapse: 'urlkey',
-        limit: '-12',
-      }, 12000, { retry: false });
+        limit: `-${STATUS_QUEUE_MAX}`,
+      }, STATUS_CDX_TIMEOUT_MS, { retry: false });
     } catch (err) {
       console.log(`Status CDX fallback failed for @${state.username}: ${err.message}`);
       if (isBlockError(err) || isTimeout(err)) state.blocked = true;
@@ -586,11 +691,17 @@ async function mergeStatusFallback(state, minTweets, isAborted, onProgress) {
       html = await fetchTimelineHtml(cap);
     } catch (err) {
       console.log(`Status snapshot ${cap.timestamp} failed: ${err.message}`);
-      if (isBlockError(err) || isTimeout(err)) state.blocked = true;
-      break;
+      // Throttling or a stalled archive stops the run. A plain 404 (index lists
+      // a capture that won't play back) just skips to the next permalink.
+      if (isBlockError(err) || isTimeout(err)) {
+        state.blocked = true;
+        break;
+      }
+      continue;
     }
     const focusedId = statusIdFromUrl(cap.url);
-    const parsed = tweetsFromStatusHtml(html, state.username, cap.timestamp, focusedId);
+    const parsed = tweetsFromApiJson(html, state.username, cap.timestamp)
+      || tweetsFromStatusHtml(html, state.username, cap.timestamp, focusedId);
     mergeProfile(state, parsed.profile);
     let added = 0;
     for (const tweet of parsed.tweets) {
