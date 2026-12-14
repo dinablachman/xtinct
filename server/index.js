@@ -635,7 +635,14 @@ function tweetsFromApiJson(body, username, waybackTimestamp) {
 // The status/* prefix scan is slow server-side (30-60s observed for an account
 // with ~1,800 captures), so it gets its own, longer timeout.
 const STATUS_CDX_TIMEOUT_MS = Number(process.env.WAYBACK_STATUS_CDX_TIMEOUT_MS) || 90000;
-const STATUS_QUEUE_MAX = 100;
+// One index call lists the whole account (a negative limit still scans every
+// capture), so ask for all of it rather than only the newest 100.
+const STATUS_QUEUE_MAX = 5000;
+// Snapshot downloads stay strictly sequential, spaced out, and bounded per
+// request: well under the archive's ~600/min playback limit, and steady
+// rather than bursty, which is what gets a shared host IP refused.
+const STATUS_FETCH_GAP_MS = Number(process.env.WAYBACK_STATUS_GAP_MS) || 350;
+const STATUS_FETCHES_PER_REQUEST = 150;
 
 async function mergeStatusFallback(state, minTweets, isAborted, onProgress) {
   if (!state.statusQueue) state.statusQueue = [];
@@ -676,10 +683,10 @@ async function mergeStatusFallback(state, minTweets, isAborted, onProgress) {
     state.statusQueue = captures;
   }
 
-  // Four page downloads, one at a time. Each page is a thread, so this is
-  // several tweets per request. More than that in one search is what trips
-  // the archive, and the client would immediately ask for the next page.
-  const fetchCap = 4;
+  // Fill this page (pages are index slices, so a short page would skip
+  // tweets), one download at a time. API-JSON captures are one tweet per
+  // download; HTML permalinks are a thread and usually give several.
+  const fetchCap = STATUS_FETCHES_PER_REQUEST;
   let fetched = 0;
   while (state.statusQueue.length && state.tweets.length < minTweets && fetched < fetchCap) {
     if (isAborted && isAborted()) return;
@@ -716,12 +723,11 @@ async function mergeStatusFallback(state, minTweets, isAborted, onProgress) {
     console.log(`@${state.username} status ${cap.timestamp}: +${added} (total ${state.tweets.length})`);
     if (onProgress && added) onProgress(state);
     if (fetched < fetchCap && state.statusQueue.length && state.tweets.length < minTweets) {
-      await sleep(200);
+      await sleep(STATUS_FETCH_GAP_MS);
     }
   }
   sortTweetsNewest(state);
   if (!state.statusQueue.length) state.exhausted = true;
-  else state.statusHeld = true;
   console.log(`Status fallback for @${state.username}: ${fetched} snapshot fetches, ${state.tweets.length} tweets, ${state.statusQueue.length} queued`);
 }
 
@@ -797,7 +803,7 @@ async function extendTimeline(username, minTweets, isAborted, onProgress) {
     // that lookup only when the timeline produced nothing, then keep going
     // through the queued permalinks on later pages.
     const startStatus = state.tweets.length === 0 && !state.statusTried;
-    const resumeStatus = !state.statusHeld && state.statusTried && state.statusQueue && state.statusQueue.length && state.tweets.length < minTweets;
+    const resumeStatus = state.statusTried && state.statusQueue && state.statusQueue.length && state.tweets.length < minTweets;
     if ((startStatus || resumeStatus) && !state.blocked && !(isAborted && isAborted())) {
       await mergeStatusFallback(state, minTweets, isAborted, onProgress);
       if (onProgress) onProgress(state);
@@ -812,9 +818,6 @@ async function extendTimeline(username, minTweets, isAborted, onProgress) {
 function timelineHasMore(state, end) {
   if (state.tweets.length > end) return true;
   if (state.blocked) return false;
-  // Leftover status URLs would be another burst of snapshot downloads. The
-  // client loads the next page on its own as soon as the list is short.
-  if (state.statusHeld && state.statusQueue && state.statusQueue.length) return false;
   if (state.statusQueue && state.statusQueue.length) return true;
   if (state.fetchCount >= MAX_SNAPSHOT_FETCHES) return false;
   if (state.snapIdx < state.snapshots.length) return true;
