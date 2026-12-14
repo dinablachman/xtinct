@@ -83,6 +83,17 @@ one process serves `/api/*` and the built client. on any Node host (Render, Rail
 
 after the first deploy, paste the public URL into the demo line at the top of this readme.
 
+## preloading an account
+
+the archive throttles shared cloud IPs (like render's) after a handful of downloads, so a big account may only partly load on the hosted site. to serve an account in full, download it ahead of time from a home connection:
+
+```bash
+npm install --prefix server
+npm run preload -- Acnewarrior72            # add --gap 800 to go slower
+```
+
+this lists the account's archived tweets (one slow index query), downloads them one at a time, and saves them to `server/preloaded/<username>.json`. stop it with ctrl+c whenever; running it again continues where it left off. commit the file and deploy: the server serves a preloaded account straight from that file without contacting the archive. re-run the command later to pick up anything archived since.
+
 ## api endpoints
 
 - `GET /api/tweets/stream/:username` - stream archived tweets (SSE, paginated)

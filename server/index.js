@@ -194,6 +194,44 @@ function markBlocked(state, why) {
   console.log(`@${state.username}: archive ${why}; pausing ${Math.round(BLOCK_COOLDOWN_MS / 1000)}s`);
 }
 
+// Accounts downloaded ahead of time with `npm run preload -- <username>` (run
+// from a home connection, which the archive doesn't throttle the way it does
+// shared cloud IPs). A preloaded account is served from disk with no archive
+// requests at all.
+const PRELOAD_DIR = path.join(__dirname, 'preloaded');
+const HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
+function readPreloaded(username) {
+  if (!HANDLE_RE.test(username)) return null;
+  const file = path.join(PRELOAD_DIR, `${username.toLowerCase()}.json`);
+  try {
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!saved || !Array.isArray(saved.tweets)) return null;
+    return saved;
+  } catch (err) {
+    if (err.code !== 'ENOENT') console.log(`Preloaded file for @${username} unreadable: ${err.message}`);
+    return null;
+  }
+}
+
+function seedFromPreloaded(state, saved) {
+  for (const tweet of saved.tweets) {
+    if (!tweet || !tweet.id || state.ids.has(tweet.id)) continue;
+    state.ids.add(tweet.id);
+    state.tweets.push(tweet);
+  }
+  sortTweetsNewest(state);
+  state.profile = { ...(saved.profile || {}) };
+  // Nothing left to look up: pages are just slices of the saved list.
+  state.preloaded = true;
+  state.exhausted = true;
+  state.classicExhausted = true;
+  state.repliesTried = true;
+  state.modernTried = true;
+  state.statusTried = true;
+  state.statusQueue = [];
+  console.log(`@${state.username}: serving ${state.tweets.length} preloaded tweets (saved ${saved.savedAt || 'unknown'})`);
+}
+
 function getAccount(username) {
   const key = username.toLowerCase();
   let state = accounts.get(key);
@@ -230,7 +268,10 @@ function getAccount(username) {
       exhausted: false,
       blocked: false,
       chain: Promise.resolve(),
+      preloaded: false,
     };
+    const saved = readPreloaded(username);
+    if (saved) seedFromPreloaded(state, saved);
     accounts.set(key, state);
   }
   return state;
@@ -1528,7 +1569,8 @@ if (fs.existsSync(path.join(distDir, 'index.html'))) {
 // Bind every interface. `listen(port)` alone can open IPv6 only, and Render's
 // health check connects over IPv4, so the deploy sits until it times out.
 const HOST = '0.0.0.0';
-app.listen(PORT, HOST, (err) => {
+// `npm run preload` requires this file for its parsers; only listen when run directly.
+if (require.main === module) app.listen(PORT, HOST, (err) => {
   // Express 5 calls this callback on listen errors (e.g. EADDRINUSE).
   // Ignoring `err` logs "running" and then the process exits cleanly.
   if (err) {
@@ -1537,3 +1579,15 @@ app.listen(PORT, HOST, (err) => {
   }
   console.log(`Server running on ${HOST}:${PORT}`);
 });
+
+module.exports = {
+  cdxLookup,
+  fetchTimelineHtml,
+  tweetsFromApiJson,
+  tweetsFromStatusHtml,
+  statusIdFromUrl,
+  isBlockError,
+  isTimeout,
+  PRELOAD_DIR,
+  HANDLE_RE,
+};
