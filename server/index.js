@@ -184,9 +184,31 @@ async function cdxLookup(params, timeoutMs = 12000, options = {}) {
 const MAX_SNAPSHOT_FETCHES = 6;
 const SNAPSHOT_PAGE = 8;
 
+// A throttled or stalled archive pauses an account for a short cooldown rather
+// than for the whole cache lifetime. Without this, one slow download froze the
+// account at whatever it had loaded (e.g. 1 tweet, "no more") for 10 minutes.
+const BLOCK_COOLDOWN_MS = Number(process.env.WAYBACK_BLOCK_COOLDOWN_MS) || 60 * 1000;
+function markBlocked(state, why) {
+  state.blocked = true;
+  state.blockedUntil = Date.now() + BLOCK_COOLDOWN_MS;
+  console.log(`@${state.username}: archive ${why}; pausing ${Math.round(BLOCK_COOLDOWN_MS / 1000)}s`);
+}
+
 function getAccount(username) {
   const key = username.toLowerCase();
   let state = accounts.get(key);
+  if (state && state.blocked && state.blockedUntil <= Date.now()) {
+    // Cooldown over: resume where we stopped, redoing any lookup the block cut off.
+    state.blocked = false;
+    if (state.exhaustedByBlock) {
+      state.exhausted = false;
+      state.exhaustedByBlock = false;
+    }
+    if (state.statusCdxFailed) {
+      state.statusTried = false;
+      state.statusCdxFailed = false;
+    }
+  }
   if (!state || state.expires <= Date.now()) {
     state = {
       key,
@@ -324,7 +346,8 @@ async function bufferSnapshots(state) {
   } catch (err) {
     console.log(`Timeline index failed for @${state.username}: ${err.message}`);
     if (isBlockError(err) || isTimeout(err) || (err.response && (err.response.status === 429 || err.response.status === 503 || err.response.status === 504))) {
-      state.blocked = true;
+      markBlocked(state, `index failed (${err.message})`);
+      state.exhaustedByBlock = true;
     }
     state.exhausted = true;
   }
@@ -662,7 +685,11 @@ async function mergeStatusFallback(state, minTweets, isAborted, onProgress) {
       }, STATUS_CDX_TIMEOUT_MS, { retry: false });
     } catch (err) {
       console.log(`Status CDX fallback failed for @${state.username}: ${err.message}`);
-      if (isBlockError(err) || isTimeout(err)) state.blocked = true;
+      if (isBlockError(err) || isTimeout(err)) {
+        markBlocked(state, `status index failed (${err.message})`);
+        state.statusCdxFailed = true;
+        state.exhaustedByBlock = true;
+      }
       state.exhausted = true;
       return;
     }
@@ -698,14 +725,30 @@ async function mergeStatusFallback(state, minTweets, isAborted, onProgress) {
       html = await fetchTimelineHtml(cap);
     } catch (err) {
       console.log(`Status snapshot ${cap.timestamp} failed: ${err.message}`);
-      // Throttling or a stalled archive stops the run. A plain 404 (index lists
-      // a capture that won't play back) just skips to the next permalink.
-      if (isBlockError(err) || isTimeout(err)) {
-        state.blocked = true;
+      const status = err.response && err.response.status;
+      if (isBlockError(err) || status === 429) {
+        // Explicit throttling: put the capture back and pause the account.
+        state.statusQueue.unshift(cap);
+        markBlocked(state, `refused a download (${err.message})`);
         break;
       }
+      if (isTimeout(err) || status === 504) {
+        // One slow download isn't a block: retry it next, in place (pages are
+        // index slices, so a tweet arriving out of order would shift them).
+        // Three timeouts in a row is a block.
+        state.statusQueue.unshift(cap);
+        state.statusFailStreak = (state.statusFailStreak || 0) + 1;
+        if (state.statusFailStreak >= 3) {
+          markBlocked(state, 'timed out 3 times in a row');
+          break;
+        }
+        await sleep(2000);
+        continue;
+      }
+      // A plain 404 (the index lists a capture that won't play back): skip it.
       continue;
     }
+    state.statusFailStreak = 0;
     const focusedId = statusIdFromUrl(cap.url);
     const parsed = tweetsFromApiJson(html, state.username, cap.timestamp)
       || tweetsFromStatusHtml(html, state.username, cap.timestamp, focusedId);
@@ -752,7 +795,7 @@ async function extendTimeline(username, minTweets, isAborted, onProgress) {
       } catch (err) {
         console.log(`Timeline snapshot ${cap.timestamp} failed: ${err.message}`);
         if (isBlockError(err)) {
-          state.blocked = true;
+          markBlocked(state, `refused a download (${err.message})`);
           break;
         }
         continue;
@@ -1389,6 +1432,16 @@ app.get('/api/tweets/stream/:username', async (req, res) => {
     sendEvent('meta', { total: state.tweets.length, page, hasMore, count: pageTweets.length });
     emitAvailable(state);
     if (aborted) return;
+    const cutShort = state.blocked && (
+      (state.statusQueue && state.statusQueue.length) || state.statusCdxFailed || !state.exhausted || state.exhaustedByBlock);
+    if (cutShort) {
+      const secs = Math.max(5, Math.ceil(((state.blockedUntil || Date.now()) - Date.now()) / 1000));
+      console.log(`Page ${page} for @${username}: cut short by archive throttling after ${state.tweets.length} tweets`);
+      sendEvent('error', {
+        message: `The archive is slowing down requests, so only ${state.tweets.length} post${state.tweets.length === 1 ? '' : 's'} loaded. Search again in about ${secs} seconds to load more.`,
+      });
+      return;
+    }
     console.log(`Page ${page} for @${username}: sent ${pageTweets.length}, html ${state.fetchCount}, cdx ${state.cdxCount}, hasMore ${hasMore}`);
     sendEvent('complete', { page, hasMore });
   } catch (err) {
