@@ -9,7 +9,8 @@
     "client": "npm run dev --prefix client",
     "server": "npm run dev --prefix server",
     "build": "npm install --prefix client --include=dev && npm install --prefix server && npm run build --prefix client",
-    "start": "node server/index.js"
+    "start": "node server/index.js",
+    "preload": "node server/preload.js"
   },
   "dependencies": {
     "concurrently": "^9.2.0"
